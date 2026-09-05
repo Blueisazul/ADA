@@ -1,0 +1,143 @@
+import os
+import shutil
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+from ada.security.git_policy import validate_git_command
+from ada.security.path_policy import resolve_workspace_path
+
+
+NetworkMode = Literal["deny", "inherit"]
+
+
+@dataclass(frozen=True)
+class ResourceLimits:
+    max_output_chars: int = 20_000
+    max_processes: int | None = None
+
+
+@dataclass(frozen=True)
+class CommandSpec:
+    executable: str
+    arguments: tuple[str, ...] = ()
+    workspace: Path = Path(".")
+    environment: dict[str, str] = field(default_factory=dict)
+    timeout_seconds: float = 30.0
+    network_mode: NetworkMode = "deny"
+    resource_limits: ResourceLimits = field(default_factory=ResourceLimits)
+
+    @classmethod
+    def create(
+        cls,
+        executable: str,
+        arguments: list[str] | tuple[str, ...],
+        workspace: Path,
+        environment: dict[str, str] | None = None,
+        timeout_seconds: float = 30.0,
+        network_mode: NetworkMode = "deny",
+        resource_limits: ResourceLimits | None = None,
+    ) -> "CommandSpec":
+        if not executable or Path(executable).name != executable:
+            raise ValueError("Executable must be a bare approved executable name")
+        if any(not isinstance(argument, str) for argument in arguments):
+            raise TypeError("Command arguments must be strings")
+        if network_mode not in {"deny", "inherit"}:
+            raise ValueError("Unsupported network mode")
+        if timeout_seconds <= 0:
+            raise ValueError("Command timeout must be positive")
+        return cls(executable, tuple(arguments), workspace.resolve(), dict(environment or {}), timeout_seconds, network_mode, resource_limits or ResourceLimits())
+
+
+class CommandPolicyError(PermissionError):
+    pass
+
+
+_DANGEROUS_ENVIRONMENT = {
+    "PYTHONPATH", "PYTHONHOME", "NODE_PATH", "RUBYLIB", "PERL5LIB", "CLASSPATH",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
+    "ADA_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+}
+
+
+def resolve_executable(name: str, workspace: Path | None = None) -> str:
+    if name.lower() in {"python", "python.exe"}:
+        return sys.executable
+    if name.lower() in {"py", "py.exe"}:
+        raise CommandPolicyError("The Python launcher is not allowed; use the selected Python interpreter")
+    if name.lower() in {"git", "git.exe"}:
+        raise CommandPolicyError("Git must use the typed Git tool")
+    resolved = shutil.which(name)
+    if not resolved or Path(resolved).name.lower() != name.lower():
+        raise CommandPolicyError(f"Executable is not available from the controlled environment: {name}")
+    resolved_path = Path(resolved).resolve()
+    if workspace is not None and (workspace == resolved_path or workspace in resolved_path.parents):
+        raise CommandPolicyError(f"Workspace-local executable execution is forbidden: {name}")
+    return str(resolved_path)
+
+
+def build_child_environment(spec: CommandSpec) -> dict[str, str]:
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _DANGEROUS_ENVIRONMENT
+    }
+    environment["PYTHONPATH"] = ""
+    environment["PYTHONHOME"] = ""
+    environment.update({key: value for key, value in spec.environment.items() if key not in _DANGEROUS_ENVIRONMENT})
+    if spec.network_mode == "deny":
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            environment.pop(key, None)
+    return environment
+
+
+def validate_command_spec(spec: CommandSpec) -> None:
+    if spec.workspace != spec.workspace.resolve():
+        raise CommandPolicyError("Command workspace must be resolved")
+    if not spec.workspace.is_dir():
+        raise CommandPolicyError("Command workspace is not a directory")
+    if spec.executable.lower() in {"cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "node", "node.exe"}:
+        raise CommandPolicyError("Interpreter or shell executable is not allowed by the generic command tool")
+    if spec.executable.lower() in {"git", "git.exe"}:
+        raise CommandPolicyError("Git must use the typed Git tool")
+    if any(argument in {"-c", "--command", "/c", "-Command", "-command"} for argument in spec.arguments):
+        raise CommandPolicyError("Inline interpreter commands are not allowed")
+    validate_git_command(" ".join((spec.executable, *spec.arguments)))
+    for argument in spec.arguments:
+        if any(token in argument for token in ("&&", "||", ";", ">", "<", "|", "`")):
+            raise CommandPolicyError("Shell syntax is not representable in CommandSpec")
+        if argument.startswith(("\\\\", "/")) or (len(argument) > 1 and argument[1] == ":"):
+            try:
+                resolved = Path(argument).resolve(strict=False)
+            except OSError as error:
+                raise CommandPolicyError(f"Invalid command path: {argument}") from error
+            if spec.workspace != resolved and spec.workspace not in resolved.parents:
+                raise CommandPolicyError("Command argument path is outside the workspace")
+
+
+def execute_command(spec: CommandSpec) -> tuple[int, str, bool, int]:
+    import subprocess
+    import time
+
+    validate_command_spec(spec)
+    executable = resolve_executable(spec.executable, spec.workspace)
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(
+            [executable, *spec.arguments],
+            cwd=spec.workspace,
+            env=build_child_environment(spec),
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=spec.timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise TimeoutError(f"Command timed out after {spec.timeout_seconds:g}s") from error
+    output = (completed.stdout + completed.stderr).strip()
+    truncated = len(output) > spec.resource_limits.max_output_chars
+    if truncated:
+        output = output[:spec.resource_limits.max_output_chars] + "\n[OUTPUT TRUNCATED]"
+    return completed.returncode, output, truncated, int((time.monotonic() - started) * 1000)

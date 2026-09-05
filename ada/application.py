@@ -1,0 +1,60 @@
+import os
+from pathlib import Path
+
+from ada.agent.loop import AgentLoop
+from ada.config.loader import load_config
+from ada.config.providers import ProviderConfigStore
+from ada.models.registry import create_provider
+from ada.security.capabilities import Capability
+from ada.security.path_policy import resolve_workspace
+from ada.security.permissions import Policy
+from ada.security.network_policy import NetworkPolicy
+from ada.tools.approvals import ApprovalManager
+from ada.tools.audit import AuditLog
+from ada.tools.base import Tool
+from ada.tools.dispatcher import ToolDispatcher
+from ada.tools.execution.shell import shell
+from ada.tools.execution.git import GitTool
+from ada.tools.execution.tests import run_tests
+from ada.tools.filesystem.list import list_files
+from ada.tools.filesystem.patch import apply_patch
+from ada.tools.filesystem.read import read_files
+from ada.tools.search.text import search
+from ada.tools.web.fetch import ControlledWebTool
+from ada.tools.web.search import JsonFileSearchProvider, normalize_search_results
+from ada.tools.registry import ToolRegistry
+from ada.tools.schemas import APPLY_PATCH, FETCH_WEB, GIT, LIST_FILES, READ_FILES, RUN_TESTS, SEARCH, SEARCH_WEB, SHELL
+
+
+def build_application(root: Path | None = None, approval_callback=None, workspace_override: Path | None = None) -> tuple[AgentLoop, Path]:
+    config = load_config(root)
+    profile = ProviderConfigStore(config.provider_config_path).get(os.getenv("ADA_PROVIDER_PROFILE", ""))
+    provider = profile.provider if profile else config.provider
+    model_name = profile.model if profile else config.model
+    base_url = profile.base_url if profile and profile.base_url else config.base_url
+    api_key = os.getenv(profile.api_key_env) if profile and profile.api_key_env else config.api_key
+    workspace = resolve_workspace(workspace_override or config.workspace)
+    policy = Policy(workspace_root=workspace, capabilities=frozenset({Capability.READ_FILES, Capability.WRITE_FILES, Capability.EXECUTE_COMMANDS, Capability.USE_GIT, Capability.ACCESS_NETWORK, Capability.QUERY_MODELS}))
+    allowed_domains = tuple(item.strip().lower() for item in os.getenv("ADA_WEB_ALLOWED_DOMAINS", "").split(",") if item.strip())
+    network_policy = NetworkPolicy(allowed_domains=allowed_domains)
+    web_tool = ControlledWebTool(network_policy, timeout_seconds=config.web_timeout, max_redirects=config.web_max_redirects, max_response_bytes=config.web_max_bytes, max_output_chars=config.web_max_chars)
+    search_provider = JsonFileSearchProvider(config.search_results_file)
+    git_tool = GitTool(workspace, policy, config.command_timeout, config.max_output_chars)
+    registry = ToolRegistry()
+    registry.register(Tool("read_files", "Read text files inside the workspace.", READ_FILES, Capability.READ_FILES, lambda paths: read_files(workspace, paths)))
+    registry.register(Tool("list_files", "List files inside the workspace.", LIST_FILES, Capability.READ_FILES, lambda path="": list_files(workspace, path)))
+    registry.register(Tool("search", "Search text in workspace files.", SEARCH, Capability.READ_FILES, lambda query, path="": search(workspace, query, path)))
+    registry.register(Tool("apply_patch", "Apply a guarded content patch to one workspace file.", APPLY_PATCH, Capability.WRITE_FILES, lambda path, content, expected_old=None: apply_patch(workspace, path, content, expected_old)))
+    registry.register(Tool("shell", "Run one approved executable with structured arguments.", SHELL, Capability.EXECUTE_COMMANDS, lambda executable, arguments, network_mode="deny": shell(workspace, policy, executable, arguments, config.command_timeout, config.max_output_chars, network_mode)))
+    registry.register(Tool("run_tests", "Run Python unittest in the authorized workspace.", RUN_TESTS, Capability.EXECUTE_COMMANDS, lambda arguments=(): run_tests(workspace, tuple(arguments), config.command_timeout, config.max_output_chars)))
+    registry.register(Tool("git", "Inspect the authorized Git workspace or create a reviewed branch.", GIT, Capability.USE_GIT, git_tool.execute, lambda arguments: arguments.get("operation") == "create_branch"))
+    registry.register(Tool("fetch_web", "Fetch HTTP/HTTPS content as untrusted external data.", FETCH_WEB, Capability.ACCESS_NETWORK, web_tool.fetch, lambda arguments: network_policy.requires_approval(arguments["url"])))
+    registry.register(Tool("search_web", "Search configured sources and return untrusted URL results.", SEARCH_WEB, Capability.ACCESS_NETWORK, lambda query, max_results=config.search_max_results: normalize_search_results(query, search_provider, max_results, network_policy, max_duration_seconds=config.search_timeout, max_result_chars=config.search_max_result_chars)))
+    dispatcher = ToolDispatcher(registry, policy, ApprovalManager(approval_callback), AuditLog(root_path(root, ".ada/audit.jsonl"), tuple(value for value in (api_key,) if value)))
+    model = create_provider(provider, model_name, api_key, base_url, config.model_timeout)
+    return AgentLoop(model, dispatcher, str(workspace), config.max_iterations, config.max_errors), workspace
+
+
+def root_path(root: Path | None, relative: str) -> Path:
+    base = (root or Path.cwd()).resolve()
+    return base / relative

@@ -107,7 +107,7 @@ def validate_command_spec(spec: CommandSpec) -> None:
     for argument in spec.arguments:
         if any(token in argument for token in ("&&", "||", ";", ">", "<", "|", "`")):
             raise CommandPolicyError("Shell syntax is not representable in CommandSpec")
-        if argument.startswith(("\\\\", "/")) or (len(argument) > 1 and argument[1] == ":"):
+        if argument.startswith(("\\", "/")) or (len(argument) > 1 and argument[1] == ":"):
             try:
                 resolved = Path(argument).resolve(strict=False)
             except OSError as error:
@@ -122,22 +122,67 @@ def execute_command(spec: CommandSpec) -> tuple[int, str, bool, int]:
 
     validate_command_spec(spec)
     executable = resolve_executable(spec.executable, spec.workspace)
-    started = time.monotonic()
-    try:
-        completed = subprocess.run(
-            [executable, *spec.arguments],
+    env = build_child_environment(spec)
+
+    if sys.platform == "win32":
+        from ada.tools.execution.sandbox_manager import SandboxManager, ExecutionSpec
+        from ada.tools.execution.sandbox import NetworkMode
+
+        net_mode = NetworkMode.DENY if spec.network_mode == "deny" else NetworkMode.ALLOW_INTERNET
+
+        sb_enabled = True
+        try:
+            p_exec = Path(executable).resolve()
+            p_prefix = Path(sys.prefix).resolve()
+            if p_exec == p_prefix or p_prefix in p_exec.parents:
+                sb_enabled = False
+        except Exception:
+            pass
+
+        exec_spec = ExecutionSpec(
+            executable=executable,
+            arguments=spec.arguments,
             cwd=spec.workspace,
-            env=build_child_environment(spec),
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=spec.timeout_seconds,
-            check=False,
+            env=env,
+            timeout_seconds=spec.timeout_seconds,
+            max_output_chars=spec.resource_limits.max_output_chars,
+            network_mode=net_mode,
+            max_processes=spec.resource_limits.max_processes,
+            sandbox_enabled=sb_enabled,
         )
-    except subprocess.TimeoutExpired as error:
-        raise TimeoutError(f"Command timed out after {spec.timeout_seconds:g}s") from error
-    output = (completed.stdout + completed.stderr).strip()
-    truncated = len(output) > spec.resource_limits.max_output_chars
-    if truncated:
-        output = output[:spec.resource_limits.max_output_chars] + "\n[OUTPUT TRUNCATED]"
-    return completed.returncode, output, truncated, int((time.monotonic() - started) * 1000)
+
+        manager = SandboxManager()
+        res = manager.execute(exec_spec)
+
+        if res.timed_out:
+            raise TimeoutError(f"Command timed out after {spec.timeout_seconds:g}s")
+
+        output = (res.stdout + res.stderr).strip()
+        truncated = res.output_truncated or len(output) > spec.resource_limits.max_output_chars
+        if truncated:
+            if len(output) > spec.resource_limits.max_output_chars:
+                output = output[:spec.resource_limits.max_output_chars]
+            if not output.endswith("[OUTPUT TRUNCATED]"):
+                output = output + "\n[OUTPUT TRUNCATED]"
+
+        return res.exit_code, output, truncated, res.duration_ms
+    else:
+        started = time.monotonic()
+        try:
+            completed = subprocess.run(
+                [executable, *spec.arguments],
+                cwd=spec.workspace,
+                env=env,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=spec.timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise TimeoutError(f"Command timed out after {spec.timeout_seconds:g}s") from error
+        output = (completed.stdout + completed.stderr).strip()
+        truncated = len(output) > spec.resource_limits.max_output_chars
+        if truncated:
+            output = output[:spec.resource_limits.max_output_chars] + "\n[OUTPUT TRUNCATED]"
+        return completed.returncode, output, truncated, int((time.monotonic() - started) * 1000)

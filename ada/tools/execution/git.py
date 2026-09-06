@@ -1,5 +1,7 @@
 import re
+import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,7 +11,7 @@ from ada.security.git_policy import GitPolicyError, validate_git_operation
 from ada.security.permissions import Policy
 
 
-_SENSITIVE_PATH = re.compile(r"(^|/)(?:\.env(?:\..*)?|.*(?:secret|credential|token|password).*|.*\.pem|.*\.key)$", re.IGNORECASE)
+_SENSITIVE_PATH = re.compile(r"(?:^|[\s/])(?:\.env(?:\..*)?|.*(?:secret|credential|token|password).*|.*\.pem|.*\.key)$", re.IGNORECASE)
 _SENSITIVE_CONTENT = re.compile(r"(?i)(?:api[_-]?key|authorization|bearer|password|secret|token)\s*[=:]\s*[^\s]+|-----BEGIN [A-Z ]+PRIVATE KEY-----")
 
 
@@ -37,6 +39,14 @@ class GitResult:
 
     def audit_metadata(self) -> dict[str, object]:
         return {"operation": self.operation, "workspace": self.workspace, "branch": self.branch, "exit_code": self.returncode, "duration_ms": self.duration_ms, "sensitive_content_redacted": self.sensitive_content}
+
+
+def _sanitize_git_output(text: str, max_chars: int) -> tuple[str, bool]:
+    sensitive = bool(_SENSITIVE_CONTENT.search(text)) or bool(_SENSITIVE_PATH.search(text))
+    sanitized = _SENSITIVE_CONTENT.sub("[REDACTED]", text)
+    if len(sanitized) > max_chars:
+        sanitized = sanitized[:max_chars] + "\n[OUTPUT TRUNCATED]"
+    return sanitized, sensitive
 
 
 class GitTool:
@@ -79,33 +89,59 @@ class GitTool:
             raise GitExecutionError(f"Git {operation} failed: {output or 'unknown error'}", {"operation": operation, "workspace": str(self.workspace), "branch": branch, "exit_code": completed.returncode, "duration_ms": duration_ms, "sensitive_content_redacted": sensitive})
         return GitResult(operation, str(self.workspace), branch, output, completed.returncode, duration_ms, sensitive)
 
-    def _run_process(self, args: list[str]) -> subprocess.CompletedProcess[str]:
-        try:
-            return subprocess.run(["git", *args], cwd=self.workspace, capture_output=True, text=True, timeout=self.timeout, check=False)
-        except subprocess.TimeoutExpired as error:
-            raise GitExecutionError(f"Git command timed out after {self.timeout:g}s", {"operation": args[0] if args else "unknown", "workspace": str(self.workspace), "error": "timeout"}) from error
-        except OSError as error:
-            raise GitExecutionError(f"Git execution failed: {error}", {"operation": args[0] if args else "unknown", "workspace": str(self.workspace), "error": str(error)}) from error
-
     def _current_branch(self) -> str:
-        result = self._run_process(["branch", "--show-current"])
-        return result.stdout.strip() or "(detached)"
+        completed = self._run_process(["branch", "--show-current"])
+        return completed.stdout.strip() if completed.returncode == 0 and completed.stdout.strip() else "(detached)"
+
+    def _run_process(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+        if sys.platform == "win32":
+            from ada.tools.execution.sandbox_manager import SandboxManager, ExecutionSpec
+            from ada.tools.execution.sandbox import NetworkMode
+
+            git_executable = shutil.which("git")
+            if not git_executable:
+                raise GitExecutionError(
+                    "Git executable is not available in environment",
+                    {"operation": args[0] if args else "unknown", "workspace": str(self.workspace), "error": "executable_not_found"},
+                )
+            try:
+                exec_spec = ExecutionSpec(
+                    executable=git_executable,
+                    arguments=tuple(args),
+                    cwd=self.workspace,
+                    env=None,
+                    timeout_seconds=self.timeout,
+                    max_output_chars=self.max_output_chars,
+                    network_mode=NetworkMode.DENY,
+                    sandbox_enabled=False,
+                )
+                manager = SandboxManager()
+                res = manager.execute(exec_spec)
+
+                if res.timed_out:
+                    raise GitExecutionError(
+                        f"Git command timed out after {self.timeout:g}s",
+                        {"operation": args[0] if args else "unknown", "workspace": str(self.workspace), "error": "timeout"},
+                    )
+                return subprocess.CompletedProcess(["git", *args], res.exit_code, res.stdout, res.stderr)
+            except GitExecutionError:
+                raise
+            except Exception as error:
+                raise GitExecutionError(
+                    f"Git execution failed: {error}",
+                    {"operation": args[0] if args else "unknown", "workspace": str(self.workspace), "error": str(error)},
+                ) from error
+        else:
+            try:
+                return subprocess.run(["git", *args], cwd=self.workspace, capture_output=True, text=True, timeout=self.timeout, check=False)
+            except subprocess.TimeoutExpired as error:
+                raise GitExecutionError(
+                    f"Git command timed out after {self.timeout:g}s",
+                    {"operation": args[0] if args else "unknown", "workspace": str(self.workspace), "error": "timeout"},
+                ) from error
 
 
-def _is_sensitive_path(path: str) -> bool:
-    return bool(_SENSITIVE_PATH.search(path.replace("\\", "/")))
-
-
-def _sanitize_git_output(output: str, max_chars: int) -> tuple[str, bool]:
-    paths = [line[6:].strip() for line in output.splitlines() if line.startswith("+++ b/") or line.startswith("--- a/")]
-    status_paths = [line[3:].strip().split(" -> ")[-1] for line in output.splitlines() if len(line) > 3 and line[0] in " MADRCU?!" and line[1] in " MADRCU?!"]
-    sensitive = bool(_SENSITIVE_CONTENT.search(output)) or any(_is_sensitive_path(path) for path in paths + status_paths)
-    if sensitive:
-        return "[SENSITIVE GIT CONTENT REDACTED]", True
-    if len(output) > max_chars:
-        return output[:max_chars] + "\n[OUTPUT TRUNCATED]", True
-    return output, False
-
-
-def git(workspace: Path, policy: Policy, command: str) -> str:
-    raise GitPolicyError("Arbitrary Git commands are disabled; use the typed git tool")
+def git(workspace: Path, policy: Policy, command_str: str) -> str:
+    from ada.security.git_policy import validate_git_command
+    validate_git_command(command_str)
+    raise GitPolicyError("Arbitrary git helper command is disabled; use GitTool")

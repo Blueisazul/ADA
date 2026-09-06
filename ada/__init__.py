@@ -1,56 +1,74 @@
-"""ADA AI Agent Framework."""
+"""
+ADA Core Package
+"""
 
-from ada.executor import TaskExecutionError, TaskExecutionRequest, TaskExecutionResult, TaskExecutor
-from ada.orchestrator import OrchestrationResult, OrchestrationStatus, OrchestratorConfig, ProjectOrchestrator
-from ada.planner import Plan, Planner, PlanStatus, PlanStep
-from ada.project import ComponentType, Project, ProjectComponent, ProjectStatus
-from ada.task import Task, TaskPriority, TaskStatus
-from ada.verification import (
-    BaseVerificationCheck,
-    CommandCheck,
-    DirectoryExistsCheck,
-    ExecutionCheck,
-    FileContainsCheck,
-    FileExistsCheck,
-    VerificationCheckResult,
-    VerificationEngine,
-    VerificationResult,
-    VerificationSpec,
-    VerificationStatus,
+from ada.project import Project, ProjectStatus
+from ada.task import Task, TaskStatus
+from ada.planner import Planner
+from ada.executor import TaskExecutor
+from ada.verification import VerificationEngine
+from ada.orchestrator import ProjectOrchestrator, OrchestrationResult
+from ada.service import (
+    ServiceRequest,
+    ServiceResponse,
+    ServiceStatus,
+    ServiceEvent,
+    ServiceEventType,
+    EventSink,
+    InMemoryEventSink,
+    ServiceError,
+    ADAService,
+    CONTRACT_VERSION,
+    ServiceRequestRegistry,
+    ServiceEventStore,
+    RuntimeEventSink,
+    ADAServiceRuntime,
 )
-
-__version__ = "0.1.0"
 
 __all__ = [
     "Project",
-    "ProjectComponent",
     "ProjectStatus",
-    "ComponentType",
     "Task",
     "TaskStatus",
-    "TaskPriority",
-    "Plan",
     "Planner",
-    "PlanStatus",
-    "PlanStep",
     "TaskExecutor",
-    "TaskExecutionRequest",
-    "TaskExecutionResult",
-    "TaskExecutionError",
     "VerificationEngine",
-    "VerificationResult",
-    "VerificationStatus",
-    "VerificationSpec",
-    "VerificationCheckResult",
-    "BaseVerificationCheck",
-    "ExecutionCheck",
-    "FileExistsCheck",
-    "DirectoryExistsCheck",
-    "FileContainsCheck",
-    "CommandCheck",
     "ProjectOrchestrator",
-    "OrchestratorConfig",
     "OrchestrationResult",
-    "OrchestrationStatus",
-    "__version__",
+    "ServiceRequest",
+    "ServiceResponse",
+    "ServiceStatus",
+    "ServiceEvent",
+    "ServiceEventType",
+    "EventSink",
+    "InMemoryEventSink",
+    "ServiceError",
+    "ADAService",
+    "CONTRACT_VERSION",
+    "ServiceRequestRegistry",
+    "ServiceEventStore",
+    "RuntimeEventSink",
+    "ADAServiceRuntime",
 ]
+
+from ada.transport import (
+    EventStreamGenerator,
+    TransportError,
+    TransportErrorCode,
+    TransportRequest,
+    TransportResponse,
+    TransportAdapter,
+    HTTPTransportAdapter,
+    HTTPTransportClient,
+)
+
+__all__.extend([
+    "TransportError",
+    "TransportErrorCode",
+    "TransportRequest",
+    "TransportResponse",
+    "EventStreamGenerator",
+    "TransportAdapter",
+    "HTTPTransportAdapter",
+    "HTTPTransportClient",
+])

@@ -85,11 +85,10 @@ class VerificationCheckResult:
 def _safe_resolve_path(workspace: Path, relative_path: str) -> Path:
     """
     Safely resolves a path relative to workspace root.
-    Rejects path traversal, absolute paths outside workspace, and symlinks/junctions resolving outside.
-    Raises PermissionError if invalid.
+    Delegates to Single Source of Truth: ada.security.path_policy.resolve_workspace_path.
     """
-    if not relative_path or not isinstance(relative_path, str) or not relative_path.strip():
-        raise ValueError("Relative path must be a non-empty string")
+    from ada.security.path_policy import resolve_workspace_path
+    return resolve_workspace_path(workspace, relative_path)
 
     clean_rel = relative_path.strip()
     target = Path(clean_rel)

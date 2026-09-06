@@ -1,4 +1,4 @@
-# ADA 0.2.0 — SECURITY & CONFINEMENT DOCUMENTATION
+﻿# ADA 0.2.0 -- SECURITY & CONFINEMENT DOCUMENTATION
 
 ## 1. COMMAND GOVERNANCE (`CommandPolicy`)
 
@@ -13,7 +13,7 @@ ADA 0.2.0 implements strict command-level governance to prevent prompt injection
 
 ## 2. WORKSPACE CONFINEMENT (`PathPolicy`)
 
-- **Workspace Root Binding**: Every `ServiceRequest` is bound to a single workspace root directory (e.g., `C:\AI-Agent\experiments\mini-production-13\projects\...`).
+- **Workspace Root Binding**: Every `ServiceRequest` is bound to a single workspace root directory.
 - **Traversal Prevention**: Relative path traversal sequences (`..\`, `../`) and absolute paths referencing locations outside the workspace root trigger immediate `WorkspaceViolationError` exceptions.
 - **CWD Confinement**: Process `cwd` must be inside the workspace root.
 
@@ -31,14 +31,32 @@ ADA 0.2.0 implements strict command-level governance to prevent prompt injection
 
 ---
 
-## 4. NETWORK & GIT SECURITY
+## 4. CANCELLATION CONFINEMENT FLOW
+
+```text
+Cancel Request
+      │
+CancellationSignal
+      │
+Orchestrator
+      │
+TaskExecutor
+      │
+Sandbox (AppContainer & Win32 Job Object)
+      │
+TerminateJobObject (Sub-60ms active process tree kill)
+```
+
+---
+
+## 5. NETWORK & GIT SECURITY
 
 - **Network Policy**: Network requests outside local host endpoints are restricted by default.
 - **Git Restrictions**: Destructive Git operations (`git reset --hard`, `git clean -fd`, `git restore`, `git push --force`) are blocked by policy.
 
 ---
 
-## 5. SECRET REDACTION & AUDITING
+## 6. SECRET REDACTION & AUDITING
 
-- **Environment Isolation**: Child processes do not inherit host environment variables containing API keys or user credentials.
+- **Environment Isolation**: Child processes do not inherit host environment variables containing API keys or user credentials (`password`, `secret`, `token`, `authorization`, `cookie`, `api_key`, `private_key`).
 - **Audit Logs**: All tool executions and security violations are logged transactionally to `.ada/audit.jsonl` with automatic credential redaction.

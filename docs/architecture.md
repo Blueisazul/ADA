@@ -1,4 +1,4 @@
-# ADA 0.2.0 — ARCHITECTURE DOCUMENTATION
+﻿# ADA 0.2.0 -- ARCHITECTURE DOCUMENTATION
 
 ## 1. PIPELINE OVERVIEW
 
@@ -6,23 +6,23 @@ ADA 0.2.0 processes software engineering requests through a multi-layered, stric
 
 ```text
 [Client Layer]         HTTPTransportClient / CLI
-                             ↓
+                             │
 [Transport Layer]      HTTPTransportAdapter (SSE Streamer / REST API)
-                             ↓
-[Service Layer]        ADAServiceRuntime → ADAService
-                             ↓
+                             │
+[Service Layer]        ADAServiceRuntime ── ADAService
+                             │
 [Planner Layer]        PlannerEngine (DAG Decomposition)
-                             ↓
+                             │
 [Orchestration Layer]  Orchestrator
-                             ↓
+                             │
 [Execution Layer]      TaskExecutor
-                             ↓
+                             │
 [Governance Layer]     CommandPolicy & PathPolicy
-                             ↓
+                             │
 [Sandbox Layer]        AppContainerSandbox + Win32 Job Object
-                             ↓
+                             │
 [Verification Layer]   VerificationEngine (Multi-Spec Gate)
-                             ↓
+                             │
 [Persistence Layer]    SQLiteEventStore (Transaction Log)
 ```
 

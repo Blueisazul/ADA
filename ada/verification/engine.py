@@ -177,6 +177,9 @@ class VerificationResult:
         }
 
 class VerificationEngine:
+    def __init__(self, executor: Any = None) -> None:
+        self.executor = executor
+
     def verify(
         self,
         project: Project,

@@ -1,4 +1,4 @@
-# ADA — AGENT DEVELOPER ARCHITECTURE
+﻿# ADA -- AGENT DEVELOPER ARCHITECTURE
 
 > **Version**: `0.2.0` (`STABLE`)  
 > **Git Commit**: `f29e467`  
@@ -52,23 +52,23 @@ Traditional AI agent runners suffer from critical operational flaws:
 
 ```text
 Client (CLI / HTTPTransportClient)
-       ↓
+       │
 HTTPTransportAdapter / SSE Server
-       ↓
+       │
 ADAServiceRuntime
-       ↓
+       │
 ADAService
-       ↓
+       │
 PlannerEngine (DAG Decomposition)
-       ↓
+       │
 Orchestrator
-       ↓
+       │
 TaskExecutor
-       ↓
+       │
 Policy & Governance (CommandPolicy & PathPolicy)
-       ↓
+       │
 AppContainerSandbox & Win32 Job Object
-       ↓
+       │
 Isolated Host Process Execution
 ```
 
@@ -86,8 +86,8 @@ Isolated Host Process Execution
 
 ```powershell
 # 1. Clone the repository
-git clone https://github.com/your-org/ada.git
-cd ada
+git clone https://github.com/Blueisazul/ADA.git
+cd ADA
 
 # 2. Verify installation and CLI
 python -m ada --help
@@ -128,7 +128,7 @@ python -m ada cancel --request-id <REQUEST_ID>
 
 Run the core ADA 0.2.0 test suite:
 ```powershell
-python -m unittest tests.test_core tests.test_planner tests.test_execution tests.test_verification tests.test_security tests.test_persistence tests.test_transport tests.test_service tests.test_e2e_vnext -v
+python -m unittest discover -s tests -p "test_*.py"
 ```
 
 Run syntax and compilation check:
@@ -140,8 +140,8 @@ python -m compileall ada
 
 ## 10. ROADMAP FOR ADA 0.3
 
-- **0.3-A — Development Loop**: Closed-loop observation, AST error diagnosis, automated code fix, and re-testing.
-- **0.3-B — Autonomous Software Build**: Full multi-file repository creation from vague requirements.
-- **0.3-C — Self-Development**: ADA 0.2.0 autonomously developing ADA 0.3 components in isolated worktrees.
-- **0.3-D — Self-Evaluation**: Automated objective quality and security scoring.
-- **0.3-E — Controlled Evolution**: Managed promotion flow with human-in-the-loop validation gates.
+- **0.3-A -- Development Loop**: Closed-loop observation, AST error diagnosis, automated code fix, and re-testing.
+- **0.3-B -- Autonomous Software Build**: Full multi-file repository creation from vague requirements.
+- **0.3-C -- Self-Development**: ADA 0.2.0 autonomously developing ADA 0.3 components in isolated worktrees.
+- **0.3-D -- Self-Evaluation**: Automated objective quality and security scoring.
+- **0.3-E -- Controlled Evolution**: Managed promotion flow with human-in-the-loop validation gates.

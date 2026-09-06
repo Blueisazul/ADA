@@ -1,5 +1,5 @@
-"""
-ADA vNext — Service Runtime, Event Store & Orchestration
+﻿"""
+ADA vNext â€” Service Runtime, Event Store & Orchestration
 Manages request processing, concurrent worker thread pool, SSE event streaming,
 process cancellation signals, and local persistence delegation.
 """
@@ -296,7 +296,10 @@ class ADAService:
             if event_sink:
                 seq += 1
                 evt = ServiceEvent.create(request.request_id, seq, etype, project_id=project.project_id if 'project' in locals() else None, task_id=tid, payload=payload)
-                event_sink.append(evt)
+                if hasattr(event_sink, 'emit'):
+                    event_sink.emit(evt)
+                elif hasattr(event_sink, 'append'):
+                    event_sink.append(evt)
 
         emit(ServiceEventType.REQUEST_ACCEPTED)
 
@@ -404,8 +407,11 @@ class ADAServiceRuntime:
             return self.event_store.get_events_after(request_id, after_sequence)
         return self.event_store.get_events(request_id)
 
+    def is_cancellation_requested(self, request_id: str) -> bool:
+        return self.registry.is_cancellation_requested(request_id) if hasattr(self.registry, 'is_cancellation_requested') else False
+
     def get_owner(self, request_id: str) -> Optional[str]:
-        req = self.registry.load_request(request_id) if hasattr(self.registry, "load_request") else None
+        req = self.registry.get_request(request_id) if hasattr(self.registry, "get_request") else None
         if not req and self.persistence_store:
             req = self.persistence_store.load_request(request_id)
         return req.owner_principal_id if req else None
@@ -425,3 +431,6 @@ class ADAServiceRuntime:
 
     def shutdown(self, wait: bool = True) -> None:
         self.pool.shutdown(wait=wait)
+
+
+

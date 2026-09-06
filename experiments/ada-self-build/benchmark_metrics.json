@@ -1,0 +1,27 @@
+{
+  "benchmark_id": "ADA-BENCHMARK-12.9-001",
+  "request_id": "req-self-build-12-9",
+  "project_id": "proj_eeebe6472aef",
+  "duration_seconds": 7.78,
+  "tasks_created": 10,
+  "tasks_completed": 4,
+  "tasks_failed": 0,
+  "tasks_blocked": 0,
+  "verification_checks": 6,
+  "verification_passed": 6,
+  "verification_failed": 0,
+  "files_created": [
+    "task_api.py",
+    "test_task_api.py",
+    "README.md",
+    "tasks.db"
+  ],
+  "tests_created": 6,
+  "tests_passed": 6,
+  "tests_failed": 0,
+  "human_interventions": 0,
+  "retries_or_replans": 0,
+  "final_status": "COMPLETED",
+  "persistence_verified": true,
+  "sandbox_isolation_verified": true
+}

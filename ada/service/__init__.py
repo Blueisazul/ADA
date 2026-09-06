@@ -35,3 +35,12 @@ __all__ = [
     "ServiceError",
     "ServiceErrorCategory",
 ]
+
+from ada.persistence import (
+    PersistenceStore,
+    SQLitePersistenceStore,
+    PersistenceError,
+    IncompatibleSchemaError,
+    PersistenceCorruptionError,
+    SCHEMA_VERSION,
+)

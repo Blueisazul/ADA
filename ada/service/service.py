@@ -33,11 +33,13 @@ class ADAService:
         verifier: Optional[VerificationEngine] = None,
         planner: Optional[Planner] = None,
         default_sink: Optional[EventSink] = None,
+        persistence_store: Optional[Any] = None,
     ) -> None:
         self._executor = executor or TaskExecutor()
         self._verifier = verifier or VerificationEngine(executor=self._executor)
         self._planner = planner or Planner()
         self._default_sink = default_sink or InMemoryEventSink()
+        self.persistence_store = persistence_store
 
     def handle(
         self,
@@ -110,6 +112,11 @@ class ADAService:
                 workspace=request.workspace,
                 project_id=request.project_id,
             )
+            if self.persistence_store:
+                try:
+                    self.persistence_store.save_project(project)
+                except Exception:
+                    pass
         except Exception as prj_err:
             error = ServiceError(
                 code="ERR_PROJECT_CREATION",
@@ -136,6 +143,12 @@ class ADAService:
         emit_evt(ServiceEventType.PLANNING_STARTED, project_id=project.project_id)
         try:
             plan = self._planner.create_plan(project, request.objective)
+            if self.persistence_store:
+                try:
+                    self.persistence_store.save_project(project)
+                    self.persistence_store.save_plan(plan)
+                except Exception:
+                    pass
             emit_evt(
                 ServiceEventType.PLAN_CREATED,
                 project_id=project.project_id,

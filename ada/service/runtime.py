@@ -18,6 +18,7 @@ from ada.service.service import ADAService
 from ada.service.events import ServiceEvent, ServiceEventType
 from ada.service.errors import ServiceError, ServiceErrorCategory
 from ada.service.registry import ServiceRequestRegistry
+from ada.persistence import SQLitePersistenceStore, PersistenceStore
 from ada.service.event_store import ServiceEventStore, RuntimeEventSink
 
 logger = logging.getLogger(__name__)
@@ -34,10 +35,26 @@ class ADAServiceRuntime:
         registry: Optional[ServiceRequestRegistry] = None,
         event_store: Optional[ServiceEventStore] = None,
         max_workers: int = 4,
+        persistence_store: Optional[Any] = None,
+        db_path: Optional[str] = None,
     ) -> None:
-        self._service = service or ADAService()
-        self._registry = registry or ServiceRequestRegistry()
-        self._event_store = event_store or ServiceEventStore()
+        if persistence_store is not None:
+            self._persistence_store = persistence_store
+        elif db_path is not None:
+            self._persistence_store = SQLitePersistenceStore(db_path)
+        else:
+            self._persistence_store = None
+
+        if self._persistence_store:
+            try:
+                self._persistence_store.recover_interrupted_requests()
+            except Exception as ex:
+                logging.warning(f"Persistence recovery warning: {ex}")
+
+        self._event_store = event_store or ServiceEventStore(persistence_store=self._persistence_store)
+        self._event_sink = RuntimeEventSink(self._event_store)
+        self._registry = registry or ServiceRequestRegistry(persistence_store=self._persistence_store)
+        self._service = service or ADAService(default_sink=self._event_sink, persistence_store=self._persistence_store)
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="ada_runtime_worker")
         self._lock = threading.RLock()
 

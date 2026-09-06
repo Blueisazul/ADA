@@ -50,7 +50,17 @@ class CommandPolicy:
     """Validates command execution specifications against security policies."""
 
     ALLOWED_EXECUTABLES: Set[str] = {
-        "python", "python3", "pytest", "git", "echo", "dir", "type", "cmd", "node", "npm"
+        "python", "python3", "pytest", "git", "echo", "dir", "type", "node", "npm"
+    }
+
+    FORBIDDEN_EXECUTABLES: Set[str] = {
+        "cmd", "cmd.exe",
+        "powershell", "powershell.exe",
+        "pwsh", "pwsh.exe",
+        "bash", "bash.exe",
+        "sh", "sh.exe",
+        "zsh", "zsh.exe",
+        "wsl", "wsl.exe",
     }
 
     FORBIDDEN_PATTERNS: Set[str] = {
@@ -58,20 +68,70 @@ class CommandPolicy:
         "shutdown", "taskkill /f /im", "reg delete", "net user"
     }
 
+    SHELL_OPERATORS: Set[str] = {
+        "|", ">", "<", ">>", "2>", "&&", "||", ";"
+    }
+
     @classmethod
     def validate_command(cls, executable: str, arguments: List[str]) -> None:
         if not executable or not isinstance(executable, str):
             raise CommandPolicyError("Executable must be a non-empty string")
 
-        exec_name = Path(executable).name.lower()
-        if exec_name not in cls.ALLOWED_EXECUTABLES and not exec_name.endswith(".exe"):
+        clean_exec = executable.strip().strip('"\'')
+        if not clean_exec:
+            raise CommandPolicyError("Executable must be a non-empty string")
+
+        exec_path = Path(clean_exec)
+        exec_name = exec_path.name.lower()
+        exec_stem = exec_path.stem.lower()
+
+        # Resolve path safely if applicable
+        resolved_name = exec_name
+        resolved_stem = exec_stem
+        try:
+            resolved_p = exec_path.resolve()
+            resolved_name = resolved_p.name.lower()
+            resolved_stem = resolved_p.stem.lower()
+        except Exception:
+            pass
+
+        # Check explicit forbidden executables and shells
+        if (
+            exec_name in cls.FORBIDDEN_EXECUTABLES
+            or exec_stem in cls.FORBIDDEN_EXECUTABLES
+            or resolved_name in cls.FORBIDDEN_EXECUTABLES
+            or resolved_stem in cls.FORBIDDEN_EXECUTABLES
+        ):
+            raise CommandPolicyError(f"Executable '{executable}' is forbidden by security policy")
+
+        # Check allowed executables or valid .exe extension
+        is_allowed = (
+            exec_name in cls.ALLOWED_EXECUTABLES
+            or exec_stem in cls.ALLOWED_EXECUTABLES
+            or resolved_name in cls.ALLOWED_EXECUTABLES
+            or resolved_stem in cls.ALLOWED_EXECUTABLES
+            or exec_name.endswith(".exe")
+        )
+
+        if not is_allowed:
             raise CommandPolicyError(f"Executable '{executable}' is not in allowed executables list")
 
         # Disallow inline interpreter code execution
-        if exec_name in ("python", "python3", "python.exe") and "-c" in arguments:
+        if (exec_stem in ("python", "python3") or exec_name in ("python.exe", "python3.exe")) and "-c" in arguments:
             raise CommandPolicyError("Inline interpreter commands ('python -c') are not allowed by security policy")
 
-        full_cmd_str = f"{executable} {' '.join(arguments)}".lower()
+        # Check shell operators (pipes, redirections, chaining) in arguments
+        for arg in arguments:
+            arg_str = str(arg).strip()
+            if arg_str in cls.SHELL_OPERATORS:
+                raise CommandPolicyError(f"Shell operator '{arg_str}' is forbidden by security policy")
+            for op in ("&&", "||", ";", "|", ">>", "2>", ">", "<"):
+                if op in arg_str and not (arg_str.startswith('"') or arg_str.startswith("'")):
+                    parts = arg_str.split()
+                    if op in parts or any(p.startswith(op) or p.endswith(op) for p in parts if len(p) > len(op)):
+                        raise CommandPolicyError(f"Shell operator '{op}' in argument '{arg_str}' is forbidden by security policy")
+
+        full_cmd_str = f"{clean_exec} {' '.join(arguments)}".lower()
         for forbidden in cls.FORBIDDEN_PATTERNS:
             if forbidden in full_cmd_str:
                 raise CommandPolicyError(f"Command contains forbidden pattern '{forbidden}'")

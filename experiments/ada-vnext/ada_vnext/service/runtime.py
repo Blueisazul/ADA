@@ -199,20 +199,64 @@ class ProjectOrchestrator:
             exec_res = self.executor.execute(project, task, cmd, cancellation_signal=cancellation_signal)
             task_results[tid] = exec_res
 
-            if exec_res.success:
-                completed.append(tid)
-                v_spec = (
-                    v_specs.get(tid) or
-                    v_specs.get(task.title) or
-                    v_specs.get(str(idx)) or
-                    v_specs.get(f"task_{idx}")
-                )
-                if v_spec and self.config.auto_verify:
-                    vr = self.verifier.verify(project, task, spec=v_spec)
-                    verif_results[tid] = vr
-            else:
+            # Check DAG dependencies
+            deps_met = True
+            for dep_id in task.dependencies:
+                if dep_id not in completed:
+                    deps_met = False
+                    break
+
+            if not deps_met:
+                task.set_status(TaskStatus.BLOCKED)
                 failed.append(tid)
+                for remaining_tid in plan.task_ids[idx + 1:]:
+                    r_task = project.get_task(remaining_tid)
+                    if r_task and r_task.status in (TaskStatus.PENDING, TaskStatus.READY):
+                        r_task.set_status(TaskStatus.BLOCKED)
                 break
+
+            # 1. Execution check
+            if not exec_res.success:
+                task.set_status(TaskStatus.FAILED)
+                failed.append(tid)
+                for remaining_tid in plan.task_ids[idx + 1:]:
+                    r_task = project.get_task(remaining_tid)
+                    if r_task and r_task.status in (TaskStatus.PENDING, TaskStatus.READY):
+                        r_task.set_status(TaskStatus.BLOCKED)
+                break
+
+            # 2. Cancellation check after execution
+            if cancellation_signal and cancellation_signal.is_cancelled():
+                task.set_status(TaskStatus.CANCELLED)
+                break
+
+            # 3. Verification check
+            v_spec = (
+                v_specs.get(tid) or
+                v_specs.get(task.title) or
+                v_specs.get(str(idx)) or
+                v_specs.get(f"task_{idx}")
+            )
+
+            if v_spec and self.config.auto_verify:
+                vr = self.verifier.verify(project, task, spec=v_spec)
+                verif_results[tid] = vr
+                if not vr.passed:
+                    task.set_status(TaskStatus.FAILED)
+                    failed.append(tid)
+                    for remaining_tid in plan.task_ids[idx + 1:]:
+                        r_task = project.get_task(remaining_tid)
+                        if r_task and r_task.status in (TaskStatus.PENDING, TaskStatus.READY):
+                            r_task.set_status(TaskStatus.BLOCKED)
+                    break
+
+            # 4. Cancellation check before marking completed
+            if cancellation_signal and cancellation_signal.is_cancelled():
+                task.set_status(TaskStatus.CANCELLED)
+                break
+
+            task.set_status(TaskStatus.COMPLETED)
+            completed.append(tid)
 
         status = ServiceStatus.COMPLETED if (len(failed) == 0 and len(completed) > 0) else ServiceStatus.FAILED
         if cancellation_signal and cancellation_signal.is_cancelled():

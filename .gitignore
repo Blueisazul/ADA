@@ -5,7 +5,9 @@ __pycache__/
 .env
 workspace/
 scratch/
+worktrees/
+*.db
+backups/
 
 # Exception for ADA vNext self-build benchmark workspace
 !experiments/ada-vnext/experiments/self-build-demo/workspace/
-backups/

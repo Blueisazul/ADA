@@ -1,124 +1,59 @@
-# ADA Architecture Specification
+# ADA 0.2.0 — ARCHITECTURE DOCUMENTATION
 
-## 1. Overview & Architectural Principles
+## 1. PIPELINE OVERVIEW
 
-ADA (Autonomous Developer Agent) is an autonomous, deterministic execution agent built for software engineering automation on Windows platforms.
-
-The system is strictly layered and enforces strong boundaries between client interfaces, service orchestration, core planning/execution, security governance, and process isolation.
+ADA 0.2.0 processes software engineering requests through a multi-layered, strictly governed pipeline:
 
 ```text
-                    CLIENTS (CLI / HTTP / SSE / IDE)
-                                   │
-                                   ▼
-                            TRANSPORT LAYER
-                 (HTTPTransportAdapter, SSE Streaming)
-                                   │
-                                   ▼
-                          SERVICE RUNTIME LAYER
-               (ADAServiceRuntime, Registry, EventStore)
-                                   │
-                                   ▼
-                           ADA SERVICE LAYER
-                              (ADAService)
-                                   │
-                                   ▼
-                            ADA CORE LAYER
-              (Planner, Orchestrator, TaskExecutor, Verification)
-                                   │
-                                   ▼
-                       SECURITY & GOVERNANCE LAYER
-                     (PathPolicy, GitPolicy, AuditLogger)
-                                   │
-                                   ▼
-                            EXECUTION LAYER
-                 (CommandSpec, GitTool, SandboxManager)
-                                   │
-                                   ▼
-                           ISOLATION LAYER
-                     (AppContainer + Job Objects)
-                                   │
-                                   ▼
-                           WINDOWS PROCESS
+[Client Layer]         HTTPTransportClient / CLI
+                             ↓
+[Transport Layer]      HTTPTransportAdapter (SSE Streamer / REST API)
+                             ↓
+[Service Layer]        ADAServiceRuntime → ADAService
+                             ↓
+[Planner Layer]        PlannerEngine (DAG Decomposition)
+                             ↓
+[Orchestration Layer]  Orchestrator
+                             ↓
+[Execution Layer]      TaskExecutor
+                             ↓
+[Governance Layer]     CommandPolicy & PathPolicy
+                             ↓
+[Sandbox Layer]        AppContainerSandbox + Win32 Job Object
+                             ↓
+[Verification Layer]   VerificationEngine (Multi-Spec Gate)
+                             ↓
+[Persistence Layer]    SQLiteEventStore (Transaction Log)
 ```
 
 ---
 
-## 2. Layer Responsibilities & Single Sources of Truth
+## 2. COMPONENT DEEP DIVE
 
-| Layer | Component | Single Source of Truth | Primary Responsibility |
-|---|---|---|---|
-| **Core** | `Project` | `ada.project.Project` | Project DAG state & dependency validation |
-| **Core** | `Task` | `ada.task.Task` | Task state lifecycle & execution step definition |
-| **Core** | `Planner` | `ada.planner.Planner` | Objective decomposition into executable Projects/Tasks |
-| **Core** | `ProjectOrchestrator` | `ada.orchestrator.ProjectOrchestrator` | DAG topological traversal & execution control loop |
-| **Core** | `TaskExecutor` | `ada.executor.TaskExecutor` | Step-by-step task execution within isolated Sandbox |
-| **Core** | `VerificationEngine` | `ada.verification.VerificationEngine` | Multi-check verification (files, checks, commands) |
-| **Service** | `ServiceRequestRegistry` | `ada.service.registry.ServiceRequestRegistry` | Asynchronous request state & status registry |
-| **Service** | `ServiceEventStore` | `ada.service.event_store.ServiceEventStore` | Monotonic request event history & live event source |
-| **Service** | `ADAServiceRuntime` | `ada.service.runtime.ADAServiceRuntime` | Async worker thread lifecycle, queueing & cancellation |
-| **Transport** | `HTTPTransportAdapter` | `ada.transport.http.HTTPTransportAdapter` | Protocol translation (RESTful & SSE endpoints) |
-| **Transport** | `EventStreamGenerator` | `ada.transport.stream.EventStreamGenerator` | Protocol-agnostic real-time event streaming & resumption |
-| **Security** | `PathPolicy` | `ada.security.path_policy.PathPolicy` | Canonical workspace path resolution & confinement |
-| **Security** | `GitPolicy` | `ada.security.git_policy.GitPolicy` | Git command safety & argument validation |
-| **Security** | `AuditLogger` | `ada.tools.audit.AuditLogger` | Security audit trail & parameter secret redaction |
-| **Execution** | `SandboxManager` | `ada.tools.execution.sandbox_manager.SandboxManager` | Process isolation & Windows AppContainer lifecycle |
-| **Execution** | `Win32JobManager` | `ada.tools.execution.job.Win32JobManager` | Low-level Win32 Job Object resource limit enforcement |
+### 2.1 Transport Layer (`ada.transport`)
+- **`HTTPTransportAdapter`**: Handles REST API requests (`/api/v1/requests`, `/status`, `/result`, `/cancel`) and Server-Sent Events (`/events`).
+- **`HTTPTransportClient`**: Standard client implementation for interacting with ADA service programmatically.
 
----
+### 2.2 Service Layer (`ada.service`)
+- **`ADAServiceRuntime`**: High-level runtime managing request lifecycles, background execution threads, active cancellation signals, and event dispatching.
+- **`ADAService`**: Core service contract interface defining request handling semantics.
 
-## 3. Official Execution Path
+### 2.3 Planner Layer (`ada.planner`)
+- **`PlannerEngine`**: Takes a high-level `ServiceRequest` objective and generates a `Project`, `Plan`, and Directed Acyclic Graph (DAG) of executable `Task` objects.
 
-All process execution within ADA MUST follow the official execution chain:
+### 2.4 Orchestration Layer (`ada.orchestrator`)
+- **`Orchestrator`**: Manages DAG execution order, resolving dependencies, tracking task readiness, and triggering verification checks upon task completion.
 
-```text
-USER REQUEST
-   │
-   ▼
-HTTPTransportAdapter / Client
-   │
-   ▼
-ADAServiceRuntime (Background Worker Thread)
-   │
-   ▼
-ADAService.execute_request()
-   │
-   ▼
-Planner.plan_project()
-   │
-   ▼
-ProjectOrchestrator.execute_project()
-   │
-   ▼
-TaskExecutor.execute_task()
-   │
-   ▼
-CommandSpec / GitTool (with PathPolicy & GitPolicy validation)
-   │
-   ▼
-SandboxManager.run_in_sandbox()
-   │
-   ▼
-Win32JobManager.create_job() + AppContainer process creation
-   │
-   ▼
-WINDOWS PROCESS
-```
+### 2.5 Governance & Security Layer (`ada.security`)
+- **`CommandPolicy`**: Enforces strict binary allowlisting (`python.exe`, `git.exe`) and rejects shell interpreters (`cmd`, `powershell`, `pwsh`, `bash`, `sh`, `wsl`) or shell syntax operators (`|`, `>`, `<`, `&&`, `;`, `-c`).
+- **`PathPolicy`**: Confines all file reads, writes, and process execution working directories to the assigned workspace root. Rejects path traversal (`..`) attempts.
 
----
+### 2.6 Sandbox Layer (`ada.execution`)
+- **`AppContainerSandbox`**: Launches processes inside a low-privilege Windows AppContainer profile.
+- **`JobObject`**: Assigns spawned child processes to a Win32 Job Object using `AssignProcessToJobObject`. Forces process tree destruction via `TerminateJobObject` on cancellation or timeout.
 
-## 4. Legacy Isolation & Compatibility
+### 2.7 Verification Layer (`ada.verification`)
+- **`VerificationEngine`**: Evaluates `VerificationSpec` assertions (e.g. `file_exists`, `file_contains`, `command_check`). Requires BOTH process exit code 0 AND all verification checks to pass before marking a task as `COMPLETED`.
 
-To preserve compatibility while keeping ADA Core clean, legacy components are strictly isolated:
-
-- `ada/application.py` & `ada/cli.py`: Legacy single-turn terminal application entry points.
-- `ada/agent/`: Legacy LLM conversational loop (`AgentLoop`).
-- `ada/sessions/` & `ada/memory/`: Legacy session persistence and retrieval.
-- `ada/tools/execution/shell.py`: Compatibility wrapper delegating directly to `CommandSpec`.
-
----
-
-## 5. Security & Boundary Guarantees
-
-1. **No Direct Execution Bypasses**: Transport, Service, Planner, and Verification layers NEVER import or invoke `subprocess`, `Popen`, `os.system`, or `CreateProcess` directly. All execution is delegated through `TaskExecutor` -> `CommandSpec` -> `SandboxManager`.
-2. **Workspace Confinement**: All file operations and path resolutions are verified against `PathPolicy` to prevent path traversal, symlink escapes, or directory escape outside the configured workspace.
-3. **No Uncontrolled Process Termination**: Transport adapters strictly manage request cancellation state via `ADAServiceRuntime.cancel()`, which signals cooperative cancellation without invoking OS termination primitives (`TerminateProcess`, `TerminateJobObject`, `os.kill`).
+### 2.8 Persistence Layer (`ada.persistence`)
+- **`SQLiteEventStore`**: Transactionally records requests, projects, plans, tasks, task results, and SSE events in SQLite database tables (`.ada/ada.db`). Restores incomplete request queues seamlessly upon startup.

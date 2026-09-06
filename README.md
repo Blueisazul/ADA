@@ -1,243 +1,147 @@
-# ADA (AI Development Agent)
+# ADA — AGENT DEVELOPER ARCHITECTURE
 
-ADA is an independent local-first programming agent. This first engine provides:
+> **Version**: `0.2.0` (`STABLE`)  
+> **Git Commit**: `f29e467`  
+> **License**: MIT (See [NOTICE.md](NOTICE.md))  
 
-- OpenAI-compatible, Ollama, and LM Studio model connections.
-- A bounded tool-calling loop with cancellation and iteration/error limits.
-- Workspace-scoped file reading, listing, search, patching, and shell tools.
-- Explicit capability/policy checks, approvals, and audit records.
-- Local conversation sessions backed by SQLite.
+---
 
-ADA does not import Cline packages or call Cline services. `Cline-Source` is a read-only architectural reference and is never a runtime dependency.
+## 1. WHAT IS ADA?
 
-## Run
+**ADA (Agent Developer Architecture)** is an autonomous, deterministic, and secure software engineering execution platform built from the ground up to execute multi-task software build, test, and refactoring objectives safely on host operating systems.
 
-```powershell
-cd C:\AI-Agent
-python -m ada.cli --workspace workspace
-```
+ADA 0.2.0 combines structured **DAG planning**, **strict policy governance**, **native OS process isolation (Windows AppContainer & Win32 Job Objects)**, and **SQLite event persistence** to guarantee that agent-generated software tasks run deterministically without process leaks, unconfined shell escapes, or false completions.
 
-Set `ADA_PROVIDER`, `ADA_MODEL`, `ADA_BASE_URL`, and the provider API key in the environment or `.env`.
+---
 
-## Ollama
+## 2. WHAT PROBLEM DOES ADA SOLVE?
 
-Install Ollama from its official distribution, start the local service, and download a model:
+Traditional AI agent runners suffer from critical operational flaws:
+- **Unconfined Shell Escapes**: Executing arbitrary shell strings (`cmd.exe /c`, `powershell.exe`) allowing prompt injections to break out of workspaces or modify host configurations.
+- **False Task Completions**: Declaring a task "successful" simply because a process returned exit code 0, without verifying whether required output files or test suites actually passed.
+- **Orphan Process Leaks**: Leaving background subprocesses, compilers, or dev servers running indefinitely when an agent task times out or is cancelled.
+- **State Loss on Restart**: Losing request execution state, event streams, or task status if the runner crashes or restarts.
 
-```powershell
-ollama pull qwen3:8b
-```
+**ADA 0.2.0 solves all four problems by architecture:**
+1. **0 Unconfined Shell Executions**: All commands pass through `CommandPolicy` and execute with `shell=False`.
+2. **Strict Verification Gate**: Execution success != Verification success != Task completion.
+3. **Win32 Job Object Confinement**: Active process trees are bound to OS Job Objects, enabling sub-60ms total process tree destruction on cancellation or timeout.
+4. **SQLite Event Stream Persistence**: All requests, task states, and SSE event streams are persisted transactionally to disk and automatically recovered upon restart.
 
-Check the connection through ADA:
+---
 
-```powershell
-$env:ADA_PROVIDER = "ollama"
-$env:ADA_MODEL = "qwen3:8b"
-$env:ADA_BASE_URL = "http://localhost:11434/v1"
-python -m ada.cli --check-connection
-```
+## 3. CURRENT CAPABILITIES (ADA 0.2.0 STABLE)
 
-Start a conversation:
+- **Autonomous Multi-Task Execution**: Builds CLI tools, REST APIs, and utility packages from high-level objectives.
+- **Sub-60ms Active Process Cancellation**: Instantly terminates running tasks and all child processes using Win32 Job Objects.
+- **Workspace Confinement**: Rejects parent path traversal (`..`) or absolute path access outside the assigned workspace root via `PathPolicy`.
+- **Zero Third-Party Dependencies**: Built entirely on standard Python 3.13 stdlib and native Windows Win32 ctypes APIs.
+- **Unified SSE Event Streaming**: Real-time event streaming (`REQUEST_ACCEPTED`, `PLANNING_STARTED`, `TASK_EXECUTING`, `VERIFICATION_SUCCESS`, `PROJECT_COMPLETED`).
+- **Restart Recovery**: Restores pending/running task queues seamlessly upon service restart.
 
-```powershell
-python -m ada.cli --workspace workspace
-```
+---
 
-ADA sends requests through its `ModelProvider` interface. Tool calls return to
-the ADA loop and are executed only by the dispatcher, policy, approval, and
-audit pipeline. API keys are never persisted in profiles or audit records;
-profiles may store only an environment-variable name.
+## 4. WHAT ADA 0.2.0 CANNOT DO YET (LIMITATIONS)
 
-If Ollama is stopped, the connection check reports a clear provider error. If
-the configured model is missing, it reports that the model is unavailable.
+- **Closed-Loop LLM Code Reflection**: ADA 0.2.0 evaluates task failures deterministically (`FAILED` status), but does not yet contain an internal AST-level LLM reflection loop to self-edit broken code in a single turn without external re-submission (targeted for ADA 0.3).
+- **Non-Windows OS Process Isolation**: Current process isolation leverages Win32 Job Objects and AppContainer APIs (Windows 10/11/Server native). POSIX cgroups v2 abstraction is planned for future versions.
 
-## Tests
+---
 
-```powershell
-python -m unittest discover -s tests -v
-```
-
-Run the optional real Ollama inspection/tool-calling integration test separately:
-
-```powershell
-$env:ADA_RUN_OLLAMA_INTEGRATION = "1"
-$env:ADA_OLLAMA_MODEL = "qwen3:8b"
-python -m unittest tests.integration.test_ollama -v
-```
-
-The normal unit suite does not require Ollama and skips these integration
-tests unless `ADA_RUN_OLLAMA_INTEGRATION=1` is set.
-
-The controlled modification and test workflow is covered offline in
-`tests/test_functional.py`. A multi-step modification task against a real
-model remains intentionally separate because model tool-call ordering is not
-deterministic enough for a repeatable integration gate yet.
-
-## Scope
-
-## Internet control
-
-`fetch_web` is a normal ADA tool. The model cannot perform HTTP directly:
+## 5. GENERAL ARCHITECTURE
 
 ```text
-Model -> ToolDispatcher -> input validation -> Capability/NetworkPolicy
-	-> approval -> urllib execution -> AuditLog -> model
+Client (CLI / HTTPTransportClient)
+       ↓
+HTTPTransportAdapter / SSE Server
+       ↓
+ADAServiceRuntime
+       ↓
+ADAService
+       ↓
+PlannerEngine (DAG Decomposition)
+       ↓
+Orchestrator
+       ↓
+TaskExecutor
+       ↓
+Policy & Governance (CommandPolicy & PathPolicy)
+       ↓
+AppContainerSandbox & Win32 Job Object
+       ↓
+Isolated Host Process Execution
 ```
 
-Only `http` and `https` are accepted. ADA resolves hostnames and rejects
-localhost, loopback, private, link-local, reserved, multicast, unspecified,
-metadata and other non-public addresses. Every redirect is revalidated and
-limited. Responses have configurable timeout, redirect, byte and character
-limits:
+---
 
-```text
-ADA_WEB_TIMEOUT=15
-ADA_WEB_MAX_REDIRECTS=5
-ADA_WEB_MAX_BYTES=5000000
-ADA_WEB_MAX_CHARS=50000
-ADA_WEB_ALLOWED_DOMAINS=docs.python.org,example.com
-```
+## 6. REQUIREMENTS
 
-Domains in `ADA_WEB_ALLOWED_DOMAINS` do not require an additional approval.
-Unknown public domains require user approval. Dangerous destinations are
-rejected automatically. HTML scripts, styles and non-content elements are
-removed; JavaScript and secondary resources are never executed or fetched.
+- **Operating System**: Windows 10, Windows 11, or Windows Server 2019/2022.
+- **Runtime**: Python 3.13 (or 3.11+).
+- **Dependencies**: **0 Third-Party Packages Required** (100% Python stdlib + Win32 ctypes).
 
-Fetched pages are returned as `[EXTERNAL UNTRUSTED CONTENT]`. Web text is data,
-not system instructions, and cannot grant ADA new permissions. Audit records
-include URL, domain, method, status, byte count, duration and truncation state;
-secrets, cookies, authorization headers and API keys are not recorded.
+---
 
-Check one URL through the same dispatcher path:
-## Web search
-
-`search_web` only discovers normalized candidates. It never opens a returned
-URL and it never grants permissions. A later `fetch_web` call must validate the
-selected URL again and request approval according to the network policy.
-
-The first provider is deliberately local and deterministic: a JSON result file
-configured with `ADA_SEARCH_RESULTS_FILE`. This avoids fragile search-engine
-scraping and avoids adding API keys or a mandatory external service. Example:
-
-```json
-[
-	{
-		"title": "Python documentation",
-		"url": "https://docs.python.org/3/",
-		"snippet": "Official Python documentation"
-	}
-]
-```
-
-Run it through the same ADA dispatcher:
+## 7. INSTALLATION & QUICK START
 
 ```powershell
-$env:ADA_SEARCH_RESULTS_FILE = ".ada/search-results.json"
-python -m ada.cli --search-web "Python documentation"
+# 1. Clone the repository
+git clone https://github.com/your-org/ada.git
+cd ada
+
+# 2. Verify installation and CLI
+python -m ada --help
 ```
 
-The provider abstraction is `SearchProvider`; `MockSearchProvider` is used by
-offline tests and future API-backed providers can implement the same contract.
-Results are limited, DNS/URL validated, marked `[EXTERNAL UNTRUSTED SEARCH
-RESULT]`, and audited by provider, query, duration, count and domains. Search
-snippets and titles are never treated as system instructions.
+---
 
+## 8. CLI USAGE
+
+### Submit an Objective
 ```powershell
-python -m ada.cli --provider ollama --model qwen3:8b --fetch-web https://example.com
+python -m ada run --objective "Construye una aplicacion CLI para gestionar tareas"
 ```
 
-The normal test suite uses fake HTTP responses and never needs Internet.
-Run the optional real connectivity test only when desired:
-
+### Check Request Status
 ```powershell
-$env:ADA_RUN_WEB_INTEGRATION = "1"
-python -m unittest tests.integration.test_web -v
+python -m ada status --request-id <REQUEST_ID>
 ```
 
-## Git control
-
-Git is exposed as a typed ADA tool and can operate only when the authorized
-workspace itself is the repository root. The model cannot submit arbitrary Git
-commands. Read-only operations are:
-
-- `status`
-- `diff`
-- `diff_stat`
-- current `branch`
-- bounded `log`
-
-`create_branch` is also available. It creates a new branch without checking it
-out and requires approval. Existing branches are never overwritten. Commits,
-pushes, resets and cleanup operations are not exposed.
-
-The following operations are rejected by `GitPolicy`, including when attempted
-through the shell tool:
-
-```text
-git reset --hard
-git clean -fd / -fdx
-git checkout -- .
-git restore .
-git branch -D
-git push --force / --force-with-lease
+### Stream Events
+```powershell
+python -m ada events --request-id <REQUEST_ID>
 ```
 
-Git results have bounded output and are audited with operation, workspace,
-branch, exit code and duration. `.env`, key/certificate files, credential-like
-paths and content matching common secret patterns are redacted before reaching
-the model or audit log. A non-Git workspace or a workspace nested inside
-another repository is rejected.
+### Get Detailed Result
+```powershell
+python -m ada result --request-id <REQUEST_ID>
+```
 
-Git inspection uses the same dispatcher and policy path as every other tool;
-there is no shell bypass. Git tests create temporary repositories and never use
-`Cline-Source`.
+### Cancel Active Request
+```powershell
+python -m ada cancel --request-id <REQUEST_ID>
+```
 
-## AgentLoop reliability
+---
 
-## Structured command execution
+## 9. RUNNING TEST SUITES
 
-The generic command tool no longer accepts a shell command string and production
-does not use `shell=True`. It receives an executable and an argument array via
-`CommandSpec`, then runs with `shell=False` through the Dispatcher. Python test
-runs use the typed `run_tests` executor; Git remains exclusively on `GitTool`.
+Run the core ADA 0.2.0 test suite:
+```powershell
+python -m unittest tests.test_core tests.test_planner tests.test_execution tests.test_verification tests.test_security tests.test_persistence tests.test_transport tests.test_service tests.test_e2e_vnext -v
+```
 
-The child environment removes provider secrets, `PYTHONPATH`, `PYTHONHOME`,
-`NODE_PATH`, language-library injection variables and proxy variables when the
-network mode is `deny`. Output, timeout, duration and exit code are audited.
+Run syntax and compilation check:
+```powershell
+python -m compileall ada
+```
 
-This is not an OS-level sandbox. An allowed executable may still access paths,
-network and child processes available to its operating-system identity. Job
-Objects, AppContainer/LPAC, Restricted Tokens and OS-level network/filesystem
-enforcement remain future work.
+---
 
-Each turn has explicit limits and structured termination reasons. ADA stops for
-`iteration_limit`, `model_error_limit`, `tool_error_limit`,
-`repeated_tool_call`, `verification_failed`, or `cancelled`; the reason is
-stored in `AgentState.termination` and emitted as a `loop_termination` event.
-Identical tool name plus canonical arguments are counted per turn and repeated
-calls stop after the configured threshold. A rejected operation remains an
-error/rejection result and never changes capabilities or policies.
+## 10. ROADMAP FOR ADA 0.3
 
-Model, turn, tool, error, cancellation, termination and verification events
-are retained in memory and written to a separate `audit.events.jsonl` file.
-Tool audit records remain in `audit.jsonl`. Both paths redact configured
-secrets.
-
-Context construction is bounded by default to 40 messages, 100,000 characters,
-and 20,000 characters per tool result. Truncation is marked explicitly with
-`[TOOL RESULT TRUNCATED FOR CONTEXT]` or `[CONTEXT TRUNCATED]`; it is never
-silent. Tool, Git, command, search and web results are tagged as external data
-and cannot change system instructions, policies, capabilities or approvals.
-
-Objective verification is available through `EvidenceVerification`. When a
-caller marks verification as required, a model's textual claim is insufficient:
-observable tool evidence must exist and pass, otherwise ADA returns a
-structured `verification_failed` termination.
-
-DNS validation occurs immediately before each request and each redirect. As
-with any client built on standard URL resolution, a hostile DNS rebinding race
-between resolution and socket connection cannot be eliminated completely
-without a pinned-IP transport; this implementation fails closed on every
-resolution result it observes.
-
-MCP execution, autonomous self-modification, subagents, and VS Code integration
-remain future work and are intentionally disabled.
+- **0.3-A — Development Loop**: Closed-loop observation, AST error diagnosis, automated code fix, and re-testing.
+- **0.3-B — Autonomous Software Build**: Full multi-file repository creation from vague requirements.
+- **0.3-C — Self-Development**: ADA 0.2.0 autonomously developing ADA 0.3 components in isolated worktrees.
+- **0.3-D — Self-Evaluation**: Automated objective quality and security scoring.
+- **0.3-E — Controlled Evolution**: Managed promotion flow with human-in-the-loop validation gates.

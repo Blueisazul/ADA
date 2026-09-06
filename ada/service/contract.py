@@ -1,9 +1,11 @@
+from __future__ import annotations
+import time
+import time
 """
 Service Contract Models for ADA Framework.
 Defines Request, Response, Status, and Contract Version.
 """
 
-from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -51,6 +53,7 @@ class ServiceRequest:
     metadata: Dict[str, Any] = field(default_factory=dict)
     options: Dict[str, Any] = field(default_factory=dict)
     owner_principal_id: Optional[str] = None
+    created_at: str = field(default_factory=lambda: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
 
     def __post_init__(self) -> None:
         """Validates ServiceRequest attributes."""
@@ -87,6 +90,7 @@ class ServiceRequest:
         metadata: Optional[Dict[str, Any]] = None,
         options: Optional[Dict[str, Any]] = None,
         owner_principal_id: Optional[str] = None,
+        created_at: Optional[str] = None,
     ) -> ServiceRequest:
         """Factory method to create a validated ServiceRequest."""
         req_id = request_id.strip() if request_id and request_id.strip() else f"req_{uuid.uuid4().hex[:12]}"
@@ -191,3 +195,5 @@ class ServiceResponse:
             finished_at=data.get("finished_at", ""),
             duration_ms=data.get("duration_ms", 0),
         )
+
+

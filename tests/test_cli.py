@@ -1,4 +1,4 @@
-"""
+﻿"""
 Unit Tests for ADA Developer CLI Interface (Phase 12.7)
 """
 
@@ -21,13 +21,13 @@ class TestCLIRunner(unittest.TestCase):
         with patch("sys.stdout", buf):
             code = main(["--version"])
         self.assertEqual(code, EXIT_SUCCESS)
-        self.assertIn("ADA CLI v0.1", buf.getvalue())
+        self.assertIn("ADA CLI v0.2.0", buf.getvalue())
 
         buf = io.StringIO()
         with patch("sys.stdout", buf):
             code = main(["version"])
         self.assertEqual(code, EXIT_SUCCESS)
-        self.assertIn("ADA CLI v0.1", buf.getvalue())
+        self.assertIn("ADA CLI v0.2.0", buf.getvalue())
 
     def test_parser_no_command_shows_help(self):
         buf = io.StringIO()
@@ -95,3 +95,4 @@ class TestCLIRunner(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

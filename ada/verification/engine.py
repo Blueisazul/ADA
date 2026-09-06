@@ -185,6 +185,7 @@ class VerificationEngine:
         project: Project,
         task: Task,
         spec: Optional[VerificationSpec] = None,
+        execution_result: Optional[Any] = None,
     ) -> VerificationResult:
         started_at = datetime.now(timezone.utc).isoformat()
         start_mono = time.monotonic()

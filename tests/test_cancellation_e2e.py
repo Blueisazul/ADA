@@ -61,8 +61,12 @@ class TestCancellationE2EIntegration(unittest.TestCase):
         self.assertEqual(final_status, ServiceStatus.CANCELLED)
 
         # Verify event sequence
-        events = self.runtime.get_events(req_id)
-        event_types = [e.event_type for e in events]
+        for _ in range(50):
+            events = self.runtime.get_events(req_id)
+            event_types = [e.event_type for e in events]
+            if ServiceEventType.REQUEST_CANCELLED in event_types:
+                break
+            time.sleep(0.02)
         self.assertIn(ServiceEventType.REQUEST_CANCELLED, event_types)
 
     def test_cancellation_stress_repeated_iterations(self):

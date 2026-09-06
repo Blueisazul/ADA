@@ -14,8 +14,8 @@ from ada.transport.client import create_cli_client, HTTPTransportClient, DirectT
 from ada.service.events import ServiceEvent, ServiceEventType
 
 
-VERSION = "0.1"
-SERVICE_CONTRACT_VERSION = "0.1"
+VERSION = "0.2.0"
+SERVICE_CONTRACT_VERSION = "0.2.0"
 
 # Exit Codes
 EXIT_SUCCESS = 0
@@ -319,3 +319,4 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+

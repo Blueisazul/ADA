@@ -118,6 +118,12 @@ class ServiceRequestRegistry:
                     pass
             return True
 
+    def set_response(self, response: ServiceResponse) -> bool:
+        return self.set_result(response.request_id, response)
+
+    def get_response(self, request_id: str) -> Optional[ServiceResponse]:
+        return self.get_result(request_id)
+
     def set_result(self, request_id: str, response: ServiceResponse) -> bool:
         """Associates a final ServiceResponse with request_id."""
         with self._lock:

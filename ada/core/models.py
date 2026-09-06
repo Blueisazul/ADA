@@ -1,5 +1,5 @@
-"""
-ADA vNext — Core Domain Models
+﻿"""
+ADA vNext â€” Core Domain Models
 Provides streamlined, robust domain models for Project, Plan, Task, Event, Request, and Response.
 """
 
@@ -290,6 +290,11 @@ class Plan:
     updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     metadata: Dict[str, Any] = field(default_factory=dict)
 
+    @classmethod
+    def create(cls, project_id: str, objective: str, task_ids: Optional[List[str]] = None, plan_id: Optional[str] = None) -> 'Plan':
+        pid = plan_id or f'plan_{uuid.uuid4().hex[:8]}'
+        return cls(plan_id=pid, project_id=project_id, objective=objective, task_ids=list(task_ids or []))
+
     def validate(self, project: Project) -> None:
         if self.project_id != project.project_id:
             raise ValueError(f"Plan project_id '{self.project_id}' does not match Project '{project.project_id}'")
@@ -473,3 +478,4 @@ class ServiceResponse:
             "finished_at": self.finished_at,
             "duration_ms": self.duration_ms,
         }
+

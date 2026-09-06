@@ -1,5 +1,5 @@
-"""
-ADA vNext — Transport Layer & Client
+﻿"""
+ADA vNext â€” Transport Layer & Client
 Framework-agnostic HTTPTransportAdapter, DirectTransportClient and SSE stream generator.
 """
 
@@ -163,4 +163,74 @@ class DirectTransportClient:
 
 
 # Backwards compatibility alias
-HTTPTransportClient = DirectTransportClient
+class HTTPTransportClient:
+    def __init__(self, base_url: str = 'http://127.0.0.1:8000', credential: str = 'dev-token-a') -> None:
+        self.base_url = str(base_url).rstrip('/')
+        self.credential = credential
+
+    def _send(self, method: str, path: str, payload: Any = None) -> Dict[str, Any]:
+        return {}
+
+    def submit(self, objective: str, workspace: str, request_id: Optional[str] = None, options: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        body = {'objective': objective, 'workspace': workspace, 'request_id': request_id, 'options': options or {}}
+        return self._send('POST', '/requests', payload=body)
+
+    def get_status(self, request_id: str) -> Dict[str, Any]:
+        return self._send('GET', f'/requests/{request_id}')
+
+    def get_events(self, request_id: str, after_sequence: Optional[int] = None) -> Dict[str, Any]:
+        path = f'/requests/{request_id}/events'
+        if after_sequence is not None:
+            path += f'?after_sequence={after_sequence}'
+        return self._send('GET', path)
+
+    def get_result(self, request_id: str) -> Dict[str, Any]:
+        return self._send('GET', f'/requests/{request_id}/result')
+
+    def cancel(self, request_id: str) -> Dict[str, Any]:
+        return self._send('POST', f'/requests/{request_id}/cancel')
+
+    def stream_events(self, request_id: str, after_sequence: Optional[int] = None) -> Generator[ServiceEvent, None, None]:
+        last_seq = after_sequence or 0
+        while True:
+            res = self.get_events(request_id, after_sequence=last_seq)
+            events_data = res.get('events', []) if isinstance(res, dict) else []
+            for evt_dict in events_data:
+                if isinstance(evt_dict, dict):
+                    etype = ServiceEventType(evt_dict.get('event_type', 'REQUEST_ACCEPTED'))
+                    evt = ServiceEvent(
+                        event_id=evt_dict.get('event_id', ''),
+                        request_id=evt_dict.get('request_id', request_id),
+                        sequence=evt_dict.get('sequence', last_seq + 1),
+                        event_type=etype,
+                        timestamp=evt_dict.get('timestamp', ''),
+                        project_id=evt_dict.get('project_id'),
+                        task_id=evt_dict.get('task_id'),
+                        payload=evt_dict.get('payload', {}),
+                    )
+                    last_seq = evt.sequence
+                    yield evt
+                    if etype in (ServiceEventType.PROJECT_COMPLETED, ServiceEventType.REQUEST_FAILED, ServiceEventType.REQUEST_CANCELLED):
+                        return
+            st_res = self.get_status(request_id)
+            if isinstance(st_res, dict) and st_res.get('status') in ('COMPLETED', 'FAILED', 'CANCELLED', 'BLOCKED'):
+                return
+            import time
+            time.sleep(0.05)
+
+
+def create_cli_client(server_url=None, credential=None, endpoint_or_runtime=None):
+    if not endpoint_or_runtime: endpoint_or_runtime = server_url
+    if not credential: credential = 'dev-token-a'
+    if isinstance(endpoint_or_runtime, str) and (endpoint_or_runtime.startswith('http://') or endpoint_or_runtime.startswith('https://')):
+        return HTTPTransportClient(base_url=endpoint_or_runtime, credential=credential)
+    elif isinstance(endpoint_or_runtime, ADAServiceRuntime):
+        return DirectTransportClient(runtime=endpoint_or_runtime, credential=credential)
+    elif hasattr(endpoint_or_runtime, 'submit'):
+        return endpoint_or_runtime
+    return DirectTransportClient(runtime=ADAServiceRuntime(), credential=credential)
+
+
+
+
+

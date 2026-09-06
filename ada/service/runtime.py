@@ -361,11 +361,11 @@ class ADAService:
         return response
 
 class ADAServiceRuntime:
-    def __init__(self, persistence_store: Optional[SQLitePersistenceStore] = None, max_workers: int = 4) -> None:
+    def __init__(self, persistence_store: Optional[SQLitePersistenceStore] = None, max_workers: int = 4, service: Optional[Any] = None) -> None:
         self.persistence_store = persistence_store or SQLitePersistenceStore()
         self.registry = ServiceRequestRegistry(self.persistence_store)
         self.event_store = ServiceEventStore(self.persistence_store)
-        self.service = ADAService(self.persistence_store)
+        self.service = service or ADAService(self.persistence_store)
         self.pool = ThreadPoolExecutor(max_workers=max_workers)
         self.cancellation_signals: Dict[str, CancellationSignal] = {}
 
@@ -382,7 +382,7 @@ class ADAServiceRuntime:
     def _run_request(self, request: ServiceRequest, sig: CancellationSignal) -> None:
         try:
             self.registry.update_status(request.request_id, ServiceStatus.RUNNING)
-            resp = self.service.execute_request(request, event_sink=self.event_store, cancellation_signal=sig)
+            resp = self.service.handle(request, event_sink=self.event_store, cancellation_signal=sig)
             self.registry.set_response(resp)
         except Exception as ex:
             fail_resp = ServiceResponse(
@@ -431,6 +431,9 @@ class ADAServiceRuntime:
 
     def shutdown(self, wait: bool = True) -> None:
         self.pool.shutdown(wait=wait)
+
+
+
 
 
 

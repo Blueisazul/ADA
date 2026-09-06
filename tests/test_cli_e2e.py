@@ -1,4 +1,4 @@
-"""
+﻿"""
 End-to-End Integration Tests for ADA Developer CLI Interface (Phase 12.7)
 CLI -> Transport Client -> ADAServiceRuntime -> ADAService -> Core -> Result
 """
@@ -49,6 +49,11 @@ class TestCLIE2EIntegration(unittest.TestCase):
         self.assertIn("req-cli-e2e-1", output)
         self.assertIn("Final Status: COMPLETED", output)
 
+        for _ in range(50):
+            st = client.get_status('req-cli-e2e-1')
+            if st.get('status') in ('COMPLETED', 'FAILED', 'CANCELLED', 'BLOCKED'):
+                break
+            time.sleep(0.1)
         buf_status = io.StringIO()
         with patch("sys.stdout", buf_status), patch("ada.interface.cli.create_cli_client", return_value=client):
             st_code = main(["status", "req-cli-e2e-1"])
@@ -83,3 +88,5 @@ class TestCLIE2EIntegration(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+

@@ -99,4 +99,5 @@ def transport_request_to_service_request(payload: Dict[str, Any]) -> ServiceRequ
         project_id=project_id.strip() if project_id else None,
         metadata=metadata,
         options=options,
+        owner_principal_id=payload.get('owner_principal_id'),
     )

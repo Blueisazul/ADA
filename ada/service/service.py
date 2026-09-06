@@ -45,6 +45,7 @@ class ADAService:
         event_sink: Optional[EventSink] = None,
         task_commands: Optional[Dict[str, Any]] = None,
         verification_specs: Optional[Dict[str, Any]] = None,
+        cancellation_signal: Optional[Any] = None,
     ) -> ServiceResponse:
         """
         Handles a ServiceRequest through the full ADA Core pipeline.
@@ -188,6 +189,7 @@ class ADAService:
             plan=plan,
             task_commands=task_commands,
             verification_specs=verification_specs,
+            cancellation_signal=cancellation_signal,
         )
 
         # Emit completion/failure events per task

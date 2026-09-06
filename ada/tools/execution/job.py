@@ -74,6 +74,7 @@ class JobExecutionResult:
     sandbox_type: str | None = None
     appcontainer_sid: str | None = None
     job_object: bool = True
+    cancelled: bool = False
 
 
 # Win32 Constants and Structures (Windows only)
@@ -369,6 +370,7 @@ class Win32JobManager:
         timeout_seconds: float = 30.0,
         max_output_chars: int = 100_000,
         sandbox: Optional[Any] = None,
+        cancellation_signal: Optional[Any] = None,
     ) -> JobExecutionResult:
         """
         Executes a process confined within the Job Object and optionally under an AppContainer sandbox.
@@ -563,7 +565,18 @@ class Win32JobManager:
         t_out.start()
         t_err.start()
 
-        # Step 5: Wait with Timeout
+        # Step 5: Wait with Timeout or Cancellation
+        cancelled_by_signal = [False]
+        def _on_cancel_job():
+            cancelled_by_signal[0] = True
+            try:
+                kernel32.TerminateJobObject(self._handle, 1)
+            except Exception:
+                pass
+
+        if cancellation_signal and hasattr(cancellation_signal, "register_callback"):
+            cancellation_signal.register_callback(_on_cancel_job)
+
         started_at = time.monotonic()
         timeout_ms = int(timeout_seconds * 1000)
         wait_res = _winapi.WaitForSingleObject(hp, timeout_ms)
@@ -590,12 +603,19 @@ class Win32JobManager:
         _winapi.CloseHandle(ht)
         _winapi.CloseHandle(hp)
 
+        if cancellation_signal and hasattr(cancellation_signal, "unregister_callback"):
+            cancellation_signal.unregister_callback(_on_cancel_job)
+
         sb_enabled = bool(sandbox and getattr(sandbox, "is_prepared", False))
         sb_type = "appcontainer+job" if sb_enabled else "job"
         sb_sid = getattr(sandbox, "sid_string", None) if sb_enabled else None
 
+        is_cancelled = cancelled_by_signal[0] or (cancellation_signal and hasattr(cancellation_signal, "is_requested") and cancellation_signal.is_requested())
+        if is_cancelled:
+            timed_out = False
+
         return JobExecutionResult(
-            exit_code=exit_code,
+            exit_code=exit_code if not is_cancelled else 1,
             stdout="".join(out_chunks),
             stderr="".join(err_chunks),
             timed_out=timed_out,
@@ -605,6 +625,7 @@ class Win32JobManager:
             sandbox_type=sb_type,
             appcontainer_sid=sb_sid,
             job_object=True,
+            cancelled=is_cancelled,
         )
 
     spawn_process = execute_process

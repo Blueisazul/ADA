@@ -8,6 +8,7 @@ import time
 import dataclasses
 from typing import Dict, Any, Optional, Tuple, List
 from ada.service.contract import ServiceRequest, ServiceResponse, ServiceStatus
+from ada.service.cancellation import CancellationSignal
 
 class ServiceRequestRegistry:
     """
@@ -25,6 +26,7 @@ class ServiceRequestRegistry:
         self._created_at: Dict[str, str] = {}
         self._updated_at: Dict[str, str] = {}
         self._owners: Dict[str, str] = {}
+        self._cancellation_signals: Dict[str, CancellationSignal] = {}
 
     def register(self, request: ServiceRequest, owner_principal_id: Optional[str] = None) -> Tuple[bool, ServiceRequest]:
         """
@@ -102,12 +104,20 @@ class ServiceRequestRegistry:
         with self._lock:
             self._futures[request_id] = future
 
+    def get_cancellation_signal(self, request_id: str) -> CancellationSignal:
+        """Retrieves or creates the thread-safe CancellationSignal for a request_id."""
+        with self._lock:
+            if request_id not in self._cancellation_signals:
+                self._cancellation_signals[request_id] = CancellationSignal()
+            return self._cancellation_signals[request_id]
+
     def request_cancellation(self, request_id: str) -> bool:
         """Flags cancellation request for a request_id."""
         with self._lock:
             if request_id not in self._requests:
                 return False
             self._cancellation_requested[request_id] = True
+            self.get_cancellation_signal(request_id).request()
             return True
 
     def is_cancellation_requested(self, request_id: str) -> bool:

@@ -63,7 +63,7 @@ class SandboxManager:
     def __init__(self, default_workspace: Path | None = None) -> None:
         self._default_workspace = Path(default_workspace).resolve() if default_workspace else None
 
-    def execute(self, spec: ExecutionSpec) -> JobExecutionResult:
+    def execute(self, spec: ExecutionSpec, cancellation_signal: Any = None) -> JobExecutionResult:
         """
         Executes an external process under combined AppContainer and Job Object confinement on Windows.
         Maintains strict fail-closed guarantees across all stages.

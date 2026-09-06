@@ -3,7 +3,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from ada.security.git_policy import validate_git_command
 from ada.security.path_policy import resolve_workspace_path
@@ -116,7 +116,7 @@ def validate_command_spec(spec: CommandSpec) -> None:
                 raise CommandPolicyError("Command argument path is outside the workspace")
 
 
-def execute_command(spec: CommandSpec) -> tuple[int, str, bool, int]:
+def execute_command(spec: CommandSpec, cancellation_signal= None) -> tuple[int, str, bool, int]:
     import subprocess
     import time
 
@@ -152,7 +152,7 @@ def execute_command(spec: CommandSpec) -> tuple[int, str, bool, int]:
         )
 
         manager = SandboxManager()
-        res = manager.execute(exec_spec)
+        res = manager.execute(exec_spec, cancellation_signal=cancellation_signal)
 
         if res.timed_out:
             raise TimeoutError(f"Command timed out after {spec.timeout_seconds:g}s")

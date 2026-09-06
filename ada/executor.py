@@ -98,6 +98,7 @@ class TaskExecutionResult:
     duration_ms: int
     timed_out: bool
     output_truncated: bool
+    cancelled: bool = False
     error: Optional[str] = None
     started_at: str = ""
     finished_at: str = ""
@@ -154,6 +155,7 @@ class TaskExecutor:
         task: Task,
         request: Union[TaskExecutionRequest, CommandSpec, List[str], Tuple[str, ...], str],
         auto_complete: bool = True,
+        cancellation_signal: Any = None,
         **kwargs: Any,
     ) -> TaskExecutionResult:
         """
@@ -178,7 +180,22 @@ class TaskExecutor:
                 f"Status must be '{TaskStatus.READY.value}'."
             )
 
-        # 3. Transition to RUNNING
+        # 3. Transition to RUNNING (unless cancelled)
+        if cancellation_signal and hasattr(cancellation_signal, "is_requested") and cancellation_signal.is_requested():
+            task.set_status(TaskStatus.CANCELLED)
+            return TaskExecutionResult(
+                task_id=task.task_id,
+                success=False,
+                status=TaskStatus.CANCELLED,
+                exit_code=1,
+                stdout="",
+                stderr="Task execution cancelled before start",
+                duration_ms=0,
+                timed_out=False,
+                output_truncated=False,
+                cancelled=True,
+                error="Cancelled",
+            )
         task.set_status(TaskStatus.RUNNING)
 
         # 4. Normalize Execution Request
@@ -253,7 +270,7 @@ class TaskExecutor:
                     network_mode=exec_req.network_mode,
                     resource_limits=exec_req.resource_limits,
                 )
-                exit_code, output, output_truncated, _ = execute_command(spec)
+                exit_code, output, output_truncated, _ = execute_command(spec, cancellation_signal=cancellation_signal)
                 stdout = output
 
         except TimeoutError as te:
@@ -272,6 +289,25 @@ class TaskExecutor:
 
         # 7. Update Task Status (COMPLETED vs FAILED)
         success = (exit_code == 0) and not timed_out and (error_msg is None)
+
+        is_canc = (cancellation_signal and hasattr(cancellation_signal, "is_requested") and cancellation_signal.is_requested())
+        if is_canc:
+            task.set_status(TaskStatus.CANCELLED)
+            return TaskExecutionResult(
+                task_id=task.task_id,
+                success=False,
+                status=TaskStatus.CANCELLED,
+                exit_code=exit_code if exit_code != 0 else 1,
+                stdout=stdout,
+                stderr=stderr,
+                duration_ms=duration_ms,
+                timed_out=False,
+                output_truncated=output_truncated,
+                cancelled=True,
+                error="Cancelled during execution",
+                started_at=started_at,
+                finished_at=finished_at,
+            )
 
         if success:
             if auto_complete:

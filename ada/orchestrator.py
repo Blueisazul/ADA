@@ -155,12 +155,16 @@ class ProjectOrchestrator:
         plan: Plan,
         verification_specs: Optional[Dict[str, VerificationSpec]] = None,
         task_commands: Optional[Dict[str, Any]] = None,
+        cancellation_signal: Optional[Any] = None,
     ) -> OrchestrationResult:
         """
         Orchestrates execution and verification of tasks in plan for project.
         """
         started_at = datetime.now(timezone.utc).isoformat()
         start_mono = time.monotonic()
+
+        if cancellation_signal and hasattr(cancellation_signal, "register_callback"):
+            cancellation_signal.register_callback(self.cancel)
 
         # 1. Validation
         if project is None or not hasattr(project, "workspace"):
@@ -410,6 +414,7 @@ class ProjectOrchestrator:
         task: Task,
         command: Any,
         verification_spec: Optional[VerificationSpec],
+        cancellation_signal: Optional[Any] = None,
     ) -> Tuple[str, Optional[TaskExecutionResult], Optional[VerificationResult], Optional[str]]:
         """
         Executes a single task via TaskExecutor, then runs VerificationEngine if auto_verify enabled.
@@ -419,11 +424,11 @@ class ProjectOrchestrator:
         err_str: Optional[str] = None
 
         try:
-            exec_res = self._executor.execute(project=project, task=task, request=command, auto_complete=False)
+            exec_res = self._executor.execute(project=project, task=task, request=command, auto_complete=False, cancellation_signal=cancellation_signal)
         except Exception as ex:
             err_str = f"Execution exception: {ex}"
 
-        if exec_res and exec_res.success and self._config.auto_verify:
+        if exec_res and exec_res.success and not getattr(exec_res, 'cancelled', False) and self._config.auto_verify:
             try:
                 verif_res = self._verifier.verify(
                     project=project,

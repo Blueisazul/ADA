@@ -8,3 +8,4 @@ scratch/
 
 # Exception for ADA vNext self-build benchmark workspace
 !experiments/ada-vnext/experiments/self-build-demo/workspace/
+backups/

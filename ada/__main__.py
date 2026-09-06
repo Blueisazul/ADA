@@ -1,10 +1,8 @@
 """
-ADA Package Entry Point (Phase 12.7)
-Allows invoking ADA via `python -m ada <command>`.
+ADA 0.2.0 Main Entrypoint
 """
-
 import sys
-from ada.interface.cli import main
+from ada.cli.main import main
 
 if __name__ == "__main__":
     sys.exit(main())

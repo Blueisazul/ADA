@@ -177,8 +177,9 @@ class VerificationResult:
         }
 
 class VerificationEngine:
-    def __init__(self, executor: Any = None) -> None:
+    def __init__(self, executor: Any = None, spec: Optional[VerificationSpec] = None) -> None:
         self.executor = executor
+        self.spec = spec
 
     def verify(
         self,
@@ -192,8 +193,9 @@ class VerificationEngine:
         start_mono = time.monotonic()
 
         task_id = task.task_id if task else (project_id or "default_task")
+        active_spec = spec or self.spec
 
-        if not spec or not spec.checks:
+        if not active_spec or not active_spec.checks:
             now = datetime.now(timezone.utc).isoformat()
             return VerificationResult(
                 task_id=task_id,
@@ -210,7 +212,7 @@ class VerificationEngine:
         check_results: List[VerificationCheckResult] = []
         all_passed = True
 
-        for chk in spec.checks:
+        for chk in active_spec.checks:
             c_res = chk.run(project, task)
             check_results.append(c_res)
             if chk.required and not c_res.passed:

@@ -1,4 +1,4 @@
-﻿"""
+"""
 ADA vNext â€” Transport Layer & Client
 Framework-agnostic HTTPTransportAdapter, DirectTransportClient and SSE stream generator.
 """

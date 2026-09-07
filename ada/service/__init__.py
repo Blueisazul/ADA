@@ -1,4 +1,4 @@
-﻿"""
+"""
 ADA Service Package (Phase 12.1 / 12.2 / 12.6)
 Exports Service Contract, Events, EventStore, Registry, Runtime, ADAService, and CancellationSignal.
 """

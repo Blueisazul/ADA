@@ -1,4 +1,4 @@
-﻿"""
+"""
 Unit Tests for ADA Developer CLI Interface (Phase 12.7)
 """
 

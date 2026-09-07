@@ -1,4 +1,4 @@
-﻿"""
+"""
 ADA vNext â€” Core Domain Models
 Provides streamlined, robust domain models for Project, Plan, Task, Event, Request, and Response.
 """

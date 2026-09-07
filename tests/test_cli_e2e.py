@@ -1,4 +1,4 @@
-﻿"""
+"""
 End-to-End Integration Tests for ADA Developer CLI Interface (Phase 12.7)
 CLI -> Transport Client -> ADAServiceRuntime -> ADAService -> Core -> Result
 """

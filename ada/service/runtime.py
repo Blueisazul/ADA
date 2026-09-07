@@ -1,4 +1,4 @@
-﻿"""
+"""
 ADA vNext â€” Service Runtime, Event Store & Orchestration
 Manages request processing, concurrent worker thread pool, SSE event streaming,
 process cancellation signals, and local persistence delegation.

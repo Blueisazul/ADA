@@ -224,7 +224,7 @@ class VerificationEngine:
         summary = "All verification checks passed." if all_passed else "One or more required verification checks failed."
 
         return VerificationResult(
-            task_id=task.task_id,
+            task_id=task_id,
             passed=all_passed,
             status=status,
             summary=summary,

@@ -182,18 +182,21 @@ class VerificationEngine:
 
     def verify(
         self,
-        project: Project,
-        task: Task,
+        project: Optional[Project] = None,
+        task: Optional[Task] = None,
         spec: Optional[VerificationSpec] = None,
         execution_result: Optional[Any] = None,
+        project_id: Optional[str] = None,
     ) -> VerificationResult:
         started_at = datetime.now(timezone.utc).isoformat()
         start_mono = time.monotonic()
 
+        task_id = task.task_id if task else (project_id or "default_task")
+
         if not spec or not spec.checks:
             now = datetime.now(timezone.utc).isoformat()
             return VerificationResult(
-                task_id=task.task_id,
+                task_id=task_id,
                 passed=True,
                 status=VerificationStatus.PASSED,
                 summary="No verification checks defined.",

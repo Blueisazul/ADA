@@ -1,6 +1,6 @@
-#type: ignore
-""",
-ADA 0.3 Agent Loop Engine (Phase 19).
+# type: ignore
+"""
+ADA 0.3 Agent Loop Engine (Phase 19 & 20).
 Provides governed, feedback-driven iteration: observe -> diagnose -> modify -> execute -> verify -> iterate.
 Strictly delegates process execution to TaskExecutor and file access authorization to PathPolicy.
 """
@@ -129,7 +129,7 @@ class DeterministicReasoner(AgentReasoner):
                     f"Detected pattern '{pattern}'. Proposing file repair.",
                     AgentDecision(
                         decision_type=AgentDecisionType.MODIFY,
-                        reason=f"Matched pattern '{pattern}' for repair.",
+                        reason=f"Matched repair pattern '{pattern}'.",
                         modification_request=mod_req,
                     )
                 )
@@ -243,6 +243,8 @@ class AgentLoop:
                 verification_ok = True
                 if self.verification_engine:
                     v_res = self.verification_engine.verify(
+                        project=dummy_project,
+                        task=dummy_task,
                         project_id="agent_loop_project",
                         execution_result=exec_res,
                     )
@@ -255,7 +257,14 @@ class AgentLoop:
                     return AgentLoopState.COMPLETED, history
 
             iter_record.state = AgentLoopState.DIAGNOSING
-            diagnosis_text, decision = self.reasoner.diagnose(objective, history + [iter_record])
+            try:
+                diagnosis_text, decision = self.reasoner.diagnose(objective, history + [iter_record])
+            except Exception as ex:
+                iter_record.error = f"Reasoner error: {ex}"
+                iter_record.state = AgentLoopState.FAILED
+                history.append(iter_record)
+                return AgentLoopState.FAILED, history
+
             iter_record.diagnosis = diagnosis_text
             iter_record.decision = decision
 

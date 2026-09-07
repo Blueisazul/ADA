@@ -79,7 +79,7 @@ if __name__ == '__main__':
         py_exe = sys.executable
         state, history = loop.run(
             objective="Fix failing test_multiply in calculator.py",
-            initial_command=[py_exe, "test_calculator.py"],
+            initial_command=[py_exe, "-B", "test_calculator.py"],
         )
 
         self.assertEqual(state, AgentLoopState.COMPLETED)

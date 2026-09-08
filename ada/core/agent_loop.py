@@ -50,6 +50,7 @@ class AgentDecisionType(str, Enum):
     RETRY = "RETRY"
     COMPLETE = "COMPLETE"
     FAIL = "FAIL"
+    TOOL_CALL = "TOOL_CALL"
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,7 @@ class AgentDecision:
     reason: str
     modification_request: Optional[FileModificationRequest] = None
     next_command: Optional[List[str]] = None
+    tool_request: Optional[Any] = None
 
 
 @dataclass
@@ -156,6 +158,7 @@ class AgentLoop:
         reasoner: AgentReasoner,
         verification_engine: Optional[VerificationEngine] = None,
         max_iterations: int = 5,
+        tool_executor: Optional[Any] = None,
     ) -> None:
         self.workspace = Path(workspace).resolve()
         self.task_executor = task_executor
@@ -163,6 +166,8 @@ class AgentLoop:
         self.verification_engine = verification_engine
         self.max_iterations = max_iterations
         self.path_policy = PathPolicy(self.workspace)
+        self.tool_executor = tool_executor
+        self.tool_call_count = 0
 
     def _apply_file_modification(self, req: FileModificationRequest) -> None:
         target_path = req.path if req.path.is_absolute() else self.workspace / req.path
@@ -280,6 +285,27 @@ class AgentLoop:
 
                 if decision.next_command:
                     current_command = list(decision.next_command)
+
+            elif decision.decision_type == AgentDecisionType.TOOL_CALL and decision.tool_request:
+                iter_record.state = AgentLoopState.MODIFYING
+                if not self.tool_executor:
+                    from ada.tools.executor import ToolExecutor
+                    self.tool_executor = ToolExecutor(self.workspace, executor=self.task_executor)
+
+                t_res = self.tool_executor.execute_tool(
+                    decision.tool_request,
+                    self.tool_call_count,
+                    cancellation_signal=cancellation_signal,
+                )
+                self.tool_call_count += 1
+
+                iter_record.stdout = t_res.to_observation_string()
+                iter_record.execution_success = t_res.success
+                if not t_res.success and t_res.error and "budget exceeded" in t_res.error.lower():
+                    iter_record.error = t_res.error
+                    iter_record.state = AgentLoopState.FAILED
+                    history.append(iter_record)
+                    return AgentLoopState.FAILED, history
 
             elif decision.decision_type == AgentDecisionType.FAIL:
                 iter_record.state = AgentLoopState.FAILED

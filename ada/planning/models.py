@@ -1,0 +1,207 @@
+# type: ignore
+"""
+Phase 24: Core Planning Models for ADA 0.3.
+Provides dataclasses and enums for structured, DAG-based executable plans.
+"""
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any, Dict, List, Optional
+import uuid
+
+
+class PlanValidationError(ValueError):
+    """Raised when a plan fails structural, DAG, tool, or path validation."""
+    pass
+
+
+class PlanExecutionError(RuntimeError):
+    """Raised when a critical error occurs during plan execution."""
+    pass
+
+
+class PlanState(str, Enum):
+    """Lifecycle states for a StructuredPlan."""
+    DRAFT = "DRAFT"
+    VALIDATED = "VALIDATED"
+    RUNNING = "RUNNING"
+    REPLANNING = "REPLANNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+    BLOCKED = "BLOCKED"
+
+
+class PlanStepState(str, Enum):
+    """Lifecycle states for individual PlanStep nodes."""
+    PENDING = "PENDING"
+    READY = "READY"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    BLOCKED = "BLOCKED"
+    CANCELLED = "CANCELLED"
+    SKIPPED = "SKIPPED"
+
+
+@dataclass
+class PlanStep:
+    """Individual step node within a StructuredPlan."""
+    id: str
+    objective: str
+    dependencies: List[str] = field(default_factory=list)
+    status: PlanStepState = PlanStepState.PENDING
+    allowed_tools: List[str] = field(default_factory=list)
+    affected_paths: List[str] = field(default_factory=list)
+    verification_criteria: List[str] = field(default_factory=list)
+    attempts: int = 0
+    last_error: Optional[str] = None
+    result: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serializes step to a JSON-safe dictionary."""
+        return {
+            "id": self.id,
+            "objective": self.objective,
+            "dependencies": list(self.dependencies),
+            "status": self.status.value if isinstance(self.status, Enum) else str(self.status),
+            "allowed_tools": list(self.allowed_tools),
+            "affected_paths": list(self.affected_paths),
+            "verification_criteria": list(self.verification_criteria),
+            "attempts": self.attempts,
+            "last_error": self.last_error,
+            "result": self.result,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PlanStep":
+        """Deserializes step from a dictionary."""
+        status_val = data.get("status", PlanStepState.PENDING.value)
+        try:
+            status = PlanStepState(status_val)
+        except ValueError:
+            status = PlanStepState.PENDING
+
+        return cls(
+            id=str(data["id"]).strip(),
+            objective=str(data.get("objective", "")).strip(),
+            dependencies=[str(d).strip() for d in data.get("dependencies", [])],
+            status=status,
+            allowed_tools=[str(t).strip() for t in data.get("allowed_tools", [])],
+            affected_paths=[str(p).strip() for p in data.get("affected_paths", [])],
+            verification_criteria=[str(c).strip() for c in data.get("verification_criteria", [])],
+            attempts=int(data.get("attempts", 0)),
+            last_error=data.get("last_error"),
+            result=data.get("result"),
+        )
+
+
+@dataclass
+class PlanRevision:
+    """Historical audit record of a plan revision / replan."""
+    revision: int
+    reason: str
+    previous_plan_summary: Dict[str, Any]
+    triggering_evidence: str
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "revision": self.revision,
+            "reason": self.reason,
+            "previous_plan_summary": dict(self.previous_plan_summary),
+            "triggering_evidence": self.triggering_evidence,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PlanRevision":
+        return cls(
+            revision=int(data.get("revision", 0)),
+            reason=str(data.get("reason", "")),
+            previous_plan_summary=dict(data.get("previous_plan_summary", {})),
+            triggering_evidence=str(data.get("triggering_evidence", "")),
+            created_at=data.get("created_at", datetime.now(timezone.utc).isoformat()),
+        )
+
+
+@dataclass
+class StructuredPlan:
+    """Complete decomposed plan aggregate for a task."""
+    plan_id: str
+    goal: str
+    steps: List[PlanStep] = field(default_factory=list)
+    state: PlanState = PlanState.DRAFT
+    revision: int = 0
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    revisions: List[PlanRevision] = field(default_factory=list)
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def create(
+        cls,
+        goal: str,
+        steps: List[PlanStep],
+        plan_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "StructuredPlan":
+        pid = plan_id or f"plan_{uuid.uuid4().hex[:8]}"
+        now = datetime.now(timezone.utc).isoformat()
+        return cls(
+            plan_id=pid,
+            goal=goal,
+            steps=steps,
+            state=PlanState.DRAFT,
+            revision=0,
+            created_at=now,
+            updated_at=now,
+            metadata=metadata or {},
+        )
+
+    def get_step(self, step_id: str) -> Optional[PlanStep]:
+        """Returns step by ID if present."""
+        clean_id = str(step_id).strip()
+        for step in self.steps:
+            if step.id == clean_id:
+                return step
+        return None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serializes StructuredPlan to a JSON-safe dictionary."""
+        return {
+            "plan_id": self.plan_id,
+            "goal": self.goal,
+            "steps": [s.to_dict() for s in self.steps],
+            "state": self.state.value if isinstance(self.state, Enum) else str(self.state),
+            "revision": self.revision,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "revisions": [r.to_dict() for r in self.revisions],
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "StructuredPlan":
+        """Deserializes StructuredPlan from a dictionary."""
+        state_val = data.get("state", PlanState.DRAFT.value)
+        try:
+            state = PlanState(state_val)
+        except ValueError:
+            state = PlanState.DRAFT
+
+        steps = [PlanStep.from_dict(sd) for sd in data.get("steps", [])]
+        revisions = [PlanRevision.from_dict(rd) for rd in data.get("revisions", [])]
+
+        return cls(
+            plan_id=str(data["plan_id"]),
+            goal=str(data.get("goal", "")),
+            steps=steps,
+            state=state,
+            revision=int(data.get("revision", 0)),
+            created_at=data.get("created_at", datetime.now(timezone.utc).isoformat()),
+            updated_at=data.get("updated_at", datetime.now(timezone.utc).isoformat()),
+            revisions=revisions,
+            metadata=dict(data.get("metadata", {})),
+        )

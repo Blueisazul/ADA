@@ -33,7 +33,12 @@ class PathPolicy:
         if ".." in parts:
             raise PathTraversalError(f"Path traversal sequence '..' detected in '{target_path}'")
 
-        resolved = Path(target_path).resolve()
+        p = Path(target_path)
+        if not p.is_absolute():
+            resolved = (self.workspace / p).resolve()
+        else:
+            resolved = p.resolve()
+
         try:
             resolved.relative_to(self.workspace)
         except ValueError:
@@ -41,6 +46,10 @@ class PathPolicy:
                 f"Path '{target_path}' (resolved: '{resolved}') escapes workspace boundary '{self.workspace}'"
             )
         return resolved
+
+    def authorize(self, target_path: Union[str, Path]) -> Path:
+        """Alias for validate_path to authorize workspace path access."""
+        return self.validate_path(target_path)
 
 class CommandPolicyError(Exception):
     """Raised when a command violates security policy execution rules."""

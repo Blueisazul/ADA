@@ -40,8 +40,19 @@ class AgentLoop:
         self.workspace = workspace
         self.max_iterations = max_iterations
         self.max_errors = max_errors
-        self.on_event = on_event
         self.event_stream = event_stream
+        if on_event:
+            if not self.event_stream:
+                from ada.events.stream import EventStream
+                self.event_stream = EventStream()
+            def _loop_legacy_adapter(evt: Any) -> None:
+                agent_evt = AgentEvent.make(
+                    evt.type.value,
+                    str(evt.payload.get("message", evt.type.value)),
+                    dict(evt.payload),
+                )
+                on_event(agent_evt)
+            self.event_stream.subscribe(_loop_legacy_adapter)
         self.max_repeated_tool_calls = max_repeated_tool_calls
         self.verification = verification
         self.max_context_messages = max_context_messages
@@ -182,15 +193,12 @@ class AgentLoop:
 
         if hasattr(self, "event_stream") and self.event_stream is not None:
             from ada.events.models import Event
-            from ada.events.types import EventType
             ev_type = _map_to_event_type(event_type)
-            payload = {"message": message}
-            if data:
-                payload.update(data)
-            self.event_stream.publish(Event.create(session_id=sid, event_type=ev_type, payload=payload))
-
-        if self.on_event:
-            self.on_event(event)
+            if ev_type is not None:
+                payload = {"message": message}
+                if data:
+                    payload.update(data)
+                self.event_stream.publish(Event.create(session_id=sid, event_type=ev_type, payload=payload))
 
 
 def _json_arguments(arguments: dict[str, Any]) -> str:
@@ -202,20 +210,14 @@ def _tool_call_signature(name: str, arguments: dict[str, Any]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _map_to_event_type(event_type: str) -> Any:
+def _map_to_event_type(event_type: str) -> Optional[Any]:
     from ada.events.types import EventType
-    if event_type in ("tool_start", "tool_requested"):
+    if event_type == "tool_start":
         return EventType.TOOL_CALL
-    elif event_type in ("tool_executed", "tool_result"):
+    elif event_type == "tool_result":
         return EventType.TOOL_RESULT
     elif event_type in ("tool_error", "tool_rejected"):
         return EventType.TOOL_ERROR
-    elif event_type == "verification_result":
-        return EventType.VERIFICATION_PASS
-    elif event_type in ("turn_start", "model_request"):
-        return EventType.STEP_START
-    elif event_type in ("completed", "model_response"):
-        return EventType.STEP_COMPLETE
     elif event_type in ("error", "loop_termination"):
         return EventType.ERROR
-    return EventType.STATE_CHANGE
+    return None

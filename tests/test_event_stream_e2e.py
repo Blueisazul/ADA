@@ -73,6 +73,7 @@ class TestEventStreamE2E(unittest.TestCase):
 
         # Confirm essential events were captured
         self.assertIn(EventType.MESSAGE_RECEIVED, event_types)
+        self.assertIn(EventType.ROUTING_DECISION, event_types)
         self.assertIn(EventType.STEP_START, event_types)
         self.assertIn(EventType.TOOL_CALL, event_types)
         self.assertIn(EventType.TOOL_RESULT, event_types)
@@ -153,7 +154,7 @@ class TestEventStreamE2E(unittest.TestCase):
 
         types = [e.type for e in captured_events]
         self.assertIn(EventType.MESSAGE_RECEIVED, types)
-        self.assertIn(EventType.STEP_START, types)
+        self.assertIn(EventType.ROUTING_DECISION, types)
         self.assertIn(EventType.TOOL_CALL, types)
         self.assertIn(EventType.TOOL_RESULT, types)
         self.assertIn(EventType.SESSION_COMPLETED, types)

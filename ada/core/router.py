@@ -37,10 +37,20 @@ class ExecutionRouter:
         Routes prompt to AgentLoop or PlanDrivenOrchestrator based on core policy.
         Returns: (mode_used, output_text, success, status_string)
         """
-        if on_event:
-            self.loop.on_event = on_event
-
         needs_planning = should_plan(prompt)
+        mode_used = "planned_orchestration" if needs_planning else "direct_agent"
+
+        event_stream = getattr(self.loop, "event_stream", None) or getattr(self.orchestrator, "event_stream", None)
+        if event_stream:
+            from ada.events import Event, EventType
+            event_stream.publish(
+                Event.create(
+                    session_id=state.session_id if state else "",
+                    event_type=EventType.ROUTING_DECISION,
+                    payload={"mode": mode_used, "planned": needs_planning},
+                )
+            )
+
         if needs_planning:
             mode_used = "planned_orchestration"
             try:

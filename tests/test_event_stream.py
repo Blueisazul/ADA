@@ -185,8 +185,9 @@ class TestEventStream(unittest.TestCase):
         self.assertIn(EventType.MESSAGE_RECEIVED, types)
 
     def test_11_legacy_on_event_adapter_compatibility(self):
-        """11. Legacy on_event callback receives legacy AgentEvent via EventStream adapter."""
+        """11. Legacy on_event callback receives legacy AgentEvent via EventStream adapter exactly once per event (no duplicates)."""
         legacy_events = []
+        stream_events = []
 
         def show_legacy(event: AgentEvent):
             legacy_events.append(event)
@@ -194,10 +195,14 @@ class TestEventStream(unittest.TestCase):
         self.mock_model.complete.return_value = ModelResponse(text="Done", tool_calls=[])
         state = self.controller.start_session(session_id="legacy_sess")
 
+        self.stream.subscribe(lambda e: stream_events.append(e), session_id="legacy_sess")
         res = self.controller.send_message("legacy_sess", "Hi", on_event=show_legacy)
         self.assertTrue(res.success)
-        self.assertGreater(len(legacy_events), 0)
-        self.assertIsInstance(legacy_events[0], AgentEvent)
+
+        # Confirm 1-to-1 match between EventStream events and legacy adapted events (NO DUPLICATES)
+        self.assertEqual(len(legacy_events), len(stream_events))
+        for legacy_evt, stream_evt in zip(legacy_events, stream_events):
+            self.assertEqual(legacy_evt.type, stream_evt.type.value)
 
     def test_12_session_isolation_multi_session(self):
         """12. Session isolation across multiple active sessions."""
@@ -269,6 +274,79 @@ class TestEventStream(unittest.TestCase):
         self.assertIn(EventType.STEP_START, types)
         self.assertIn(EventType.STEP_COMPLETE, types)
         self.assertIn(EventType.VERIFICATION_PASS, types)
+
+    def test_14_exact_tool_event_counts(self):
+        """14. Single tool call execution emits exactly TOOL_CALL x1 and TOOL_RESULT x1."""
+        events = []
+        self.stream.subscribe(lambda e: events.append(e), session_id="tool_sess")
+
+        from ada.runtime import LocalRuntime
+        dispatcher = ToolDispatcher(registry=self.registry, policy=self.policy, approvals=ApprovalManager(), audit=AuditLog(self.workspace / "audit.log"))
+        runtime = LocalRuntime(dispatcher=dispatcher)
+        agent_loop = AgentLoop(model=self.mock_model, runtime=runtime, event_stream=self.stream)
+
+        # Mock model to return a tool call then finish
+        self.mock_model.complete.side_effect = [
+            ModelResponse(text="Calling tool", tool_calls=[ToolCall(id="tc1", name="read_files", arguments={"paths": ["a.txt"]})]),
+            ModelResponse(text="Finished", tool_calls=[]),
+        ]
+
+        state = AgentState(session_id="tool_sess")
+        res = agent_loop.run("Read file", state=state)
+        self.assertEqual(res, "Finished")
+
+        tool_calls = [e for e in events if e.type == EventType.TOOL_CALL]
+        tool_results = [e for e in events if e.type == EventType.TOOL_RESULT]
+        tool_errors = [e for e in events if e.type == EventType.TOOL_ERROR]
+
+        self.assertEqual(len(tool_calls), 1)
+        self.assertEqual(len(tool_results), 1)
+        self.assertEqual(len(tool_errors), 0)
+
+    def test_15_exact_step_and_verification_counts(self):
+        """15. Single step orchestration emits exactly STEP_START x1, VERIFICATION_PASS x1, STEP_COMPLETE x1."""
+        events = []
+        self.stream.subscribe(lambda e: events.append(e), session_id="exact_orch")
+
+        from ada.planning.models import StructuredPlan, PlanStep, PlanState, PlanStepState
+        from ada.planning.planner import QwenPlanner
+        from ada.planning.validator import PlanValidator
+        from ada.runtime import LocalRuntime
+        from ada.verification.engine import VerificationEngine
+
+        dispatcher = ToolDispatcher(registry=self.registry, policy=self.policy, approvals=ApprovalManager(), audit=AuditLog(self.workspace / "audit.log"))
+        runtime = LocalRuntime(dispatcher=dispatcher)
+        agent_loop = AgentLoop(model=self.mock_model, runtime=runtime, event_stream=self.stream)
+        mock_planner = MagicMock(spec=QwenPlanner)
+        mock_planner.plan.return_value = StructuredPlan(
+            plan_id="p1",
+            goal="Task",
+            steps=[PlanStep(id="s1", objective="Obj", affected_paths=[], status=PlanStepState.PENDING)],
+            state=PlanState.DRAFT,
+        )
+
+        orchestrator = PlanDrivenOrchestrator(
+            planner=mock_planner,
+            agent_loop=agent_loop,
+            verification_engine=VerificationEngine(),
+            validator=MagicMock(spec=PlanValidator),
+            workspace=self.workspace,
+            event_stream=self.stream,
+        )
+
+        self.mock_model.complete.return_value = ModelResponse(text="Done s1", tool_calls=[])
+        state = AgentState(session_id="exact_orch")
+
+        res = orchestrator.run_planned_task("Task", state=state)
+        self.assertTrue(res.success)
+
+        step_starts = [e for e in events if e.type == EventType.STEP_START]
+        step_completes = [e for e in events if e.type == EventType.STEP_COMPLETE]
+        verif_passes = [e for e in events if e.type == EventType.VERIFICATION_PASS]
+
+        self.assertEqual(len(step_starts), 1)
+        self.assertEqual(len(step_completes), 1)
+        self.assertEqual(len(verif_passes), 1)
 
 
 if __name__ == "__main__":

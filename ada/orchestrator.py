@@ -1,7 +1,8 @@
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
+from ada.events import Event, EventType
 from ada.agent.loop import AgentLoop
 from ada.agent.state import AgentState
 from ada.core.models import Project, Task
@@ -81,6 +82,7 @@ class PlanDrivenOrchestrator:
         validator: PlanValidator,
         workspace: Path,
         max_plan_revisions: int = 3,
+        event_stream: Optional[Any] = None,
     ) -> None:
         self.planner = planner
         self.agent_loop = agent_loop
@@ -88,6 +90,17 @@ class PlanDrivenOrchestrator:
         self.validator = validator
         self.workspace = Path(workspace).resolve()
         self.max_plan_revisions = max_plan_revisions
+        self.event_stream = event_stream
+
+    def _emit(self, event_type: EventType, session_id: str, payload: Dict[str, Any]) -> None:
+        if self.event_stream:
+            self.event_stream.publish(
+                Event.create(
+                    session_id=session_id,
+                    event_type=event_type,
+                    payload=payload,
+                )
+            )
 
     def _get_ready_steps(self, plan: StructuredPlan) -> List[PlanStep]:
         """Returns PENDING steps whose dependencies are all COMPLETED, sorted deterministically by ID."""
@@ -151,6 +164,9 @@ class PlanDrivenOrchestrator:
         current_plan = initial_plan
         current_plan.state = PlanState.RUNNING
 
+        session_id = state.session_id if (state and hasattr(state, "session_id")) else ""
+        self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
+
         step_results: Dict[str, StepExecutionResult] = {}
         revisions_count = 0
 
@@ -164,11 +180,14 @@ class PlanDrivenOrchestrator:
                     current_plan.state = PlanState.COMPLETED
                 else:
                     current_plan.state = PlanState.FAILED
+                self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
                 break
 
             current_step = ready_steps[0]
             current_step.status = PlanStepState.RUNNING
             current_step.attempts += 1
+
+            self._emit(EventType.STEP_START, session_id, {"step_id": current_step.id, "objective": current_step.objective})
 
             # 1. EXECUTE via AgentLoop
             agent_output = self.agent_loop.run(current_step.objective, state=state)
@@ -190,6 +209,7 @@ class PlanDrivenOrchestrator:
                     # Trigger replan for execution failure if budget remains
                     if revisions_count < self.max_plan_revisions:
                         current_plan.state = PlanState.REPLANNING
+                        self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
                         evidence = f"Step '{current_step.id}' execution failed: {current_step.last_error}"
                         try:
                             revised = self.planner.replan(
@@ -202,14 +222,17 @@ class PlanDrivenOrchestrator:
                             self.validator.validate(revised)
                             current_plan = revised
                             current_plan.state = PlanState.RUNNING
+                            self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
                             revisions_count += 1
                         except Exception as replan_err:
                             current_plan.state = PlanState.FAILED
                             current_plan.metadata["replan_error"] = str(replan_err)
+                            self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
                             break
                     else:
                         current_plan.state = PlanState.FAILED
                         current_plan.metadata["failure_reason"] = "MAX_REVISIONS_EXCEEDED"
+                        self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
                         break
                     continue
 
@@ -234,9 +257,12 @@ class PlanDrivenOrchestrator:
             if v_res.passed:
                 current_step.status = PlanStepState.COMPLETED
                 current_step.result = agent_output
+                self._emit(EventType.VERIFICATION_PASS, session_id, {"step_id": current_step.id, "summary": v_res.summary})
+                self._emit(EventType.STEP_COMPLETE, session_id, {"step_id": current_step.id, "objective": current_step.objective})
             else:
                 current_step.status = PlanStepState.FAILED
                 current_step.last_error = f"Verification failed: {v_res.summary}"
+                self._emit(EventType.VERIFICATION_FAIL, session_id, {"step_id": current_step.id, "summary": v_res.summary})
                 self._update_blocked_steps(current_plan)
 
                 # 3. REPLAN if verification failed and budget remains

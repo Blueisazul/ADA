@@ -6,15 +6,18 @@ Isolates UI hosts from AgentLoop, PlanDrivenOrchestrator, Planner, Runtime, and 
 
 from dataclasses import dataclass, field
 from pathlib import Path
-
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
+from ada.agent.events import AgentEvent
 from ada.agent.loop import AgentLoop
 from ada.agent.state import AgentState
 from ada.application import build_orchestrated_application
 from ada.core.router import ExecutionRouter
 from ada.domain.session import SessionState
+from ada.events.models import Event
+from ada.events.stream import EventStream, SubscriptionHandle
+from ada.events.types import EventType
 from ada.orchestrator import PlanDrivenOrchestrator
 from ada.runtime.action import AgentAction
 from ada.sessions.models import Session
@@ -38,7 +41,7 @@ class HostResult:
 class HostController:
     """
     Core Host Boundary Facade.
-    Composes SessionStore, ExecutionRouter, AgentLoop, Orchestrator, and LocalRuntime
+    Composes SessionStore, ExecutionRouter, AgentLoop, Orchestrator, LocalRuntime, and EventStream
     without exposing internal Core abstractions to the Host.
     """
 
@@ -49,15 +52,20 @@ class HostController:
         root_path: Optional[Path] = None,
         router: Optional[ExecutionRouter] = None,
         session_store: Optional[SQLiteSessionStore] = None,
+        event_stream: Optional[EventStream] = None,
     ) -> None:
         self.root_path = (root_path or Path.cwd()).resolve()
         self.workspace_path = (workspace_path or self.root_path).resolve()
+        self.event_stream = event_stream or EventStream()
 
         if router is not None:
             self.router = router
             self.orchestrator = router.orchestrator
             self.loop = router.loop
             self.workspace = self.workspace_path
+            self.loop.event_stream = self.event_stream
+            if hasattr(self.orchestrator, "event_stream"):
+                self.orchestrator.event_stream = self.event_stream
         else:
             orchestrator, loop, ws = build_orchestrated_application(
                 root=self.root_path,
@@ -67,10 +75,25 @@ class HostController:
             self.orchestrator = orchestrator
             self.loop = loop
             self.workspace = ws
+            self.loop.event_stream = self.event_stream
+            if hasattr(self.orchestrator, "event_stream"):
+                self.orchestrator.event_stream = self.event_stream
             self.router = ExecutionRouter(self.loop, self.orchestrator)
 
         self.session_store = session_store or SQLiteSessionStore(self.workspace / ".ada/sessions.sqlite3")
         self._active_sessions: Dict[str, Tuple[Session, AgentState]] = {}
+
+    def subscribe(
+        self,
+        callback: Callable[[Event], None],
+        session_id: Optional[str] = None,
+    ) -> SubscriptionHandle:
+        """Subscribes a callback to EventStream for session_id or globally."""
+        return self.event_stream.subscribe(callback, session_id=session_id)
+
+    def unsubscribe(self, handle: SubscriptionHandle) -> None:
+        """Unsubscribes a handle from EventStream."""
+        self.event_stream.unsubscribe(handle)
 
     def start_session(
         self,
@@ -92,14 +115,22 @@ class HostController:
             session = Session(session_id=sid, messages=[], workspace_path=str(self.workspace))
 
         state = AgentState()
+        state.session_id = session.session_id
         state.messages = list(session.messages)
 
         # Update active mode on canonical SessionState
         session.state.active_mode = mode
         self._active_sessions[session.session_id] = (session, state)
 
-        # Persist session initial state
+        # Persist session initial state & emit SESSION_STARTED
         self.session_store.save(session)
+        self.event_stream.publish(
+            Event.create(
+                session_id=session.session_id,
+                event_type=EventType.SESSION_STARTED,
+                payload={"mode": mode, "workspace_path": str(self.workspace)},
+            )
+        )
         return session.state
 
     def send_message(
@@ -111,6 +142,7 @@ class HostController:
         """
         Executes a user message by delegating routing to ExecutionRouter.
         Updates conversation state and persists the session.
+        Legacy on_event callbacks are adapted via temporary session-isolated EventStream subscription.
         """
         if session_id not in self._active_sessions:
             # Attempt lazy load
@@ -118,32 +150,70 @@ class HostController:
             if loaded is None:
                 raise ValueError(f"Session not found: {session_id}")
             state = AgentState()
+            state.session_id = session_id
             state.messages = list(loaded.messages)
             self._active_sessions[session_id] = (loaded, state)
 
         session, state = self._active_sessions[session_id]
+        state.session_id = session_id
 
-        mode_used, output_text, success, status = self.router.route_and_execute(
-            prompt, state=state, on_event=on_event
-        )
+        # Temporary subscription for legacy on_event adapter
+        sub_handle = None
+        if on_event:
+            def legacy_adapter(evt: Event) -> None:
+                agent_evt = AgentEvent.make(
+                    evt.type.value,
+                    str(evt.payload.get("message", evt.type.value)),
+                    dict(evt.payload),
+                )
+                on_event(agent_evt)
 
-        # Sync session messages with state
-        session.messages = list(state.messages)
-        self.session_store.save(session)
+            sub_handle = self.event_stream.subscribe(legacy_adapter, session_id=session_id)
 
-        summary_text = output_text[:200] if output_text else ""
+        try:
+            self.event_stream.publish(
+                Event.create(
+                    session_id=session_id,
+                    event_type=EventType.MESSAGE_RECEIVED,
+                    payload={"prompt": prompt},
+                )
+            )
 
-        return HostResult(
-            session_id=session_id,
-            success=success,
-            status=status,
-            output=output_text,
-            summary=summary_text,
-            mode_used=mode_used,
-            iterations=state.iterations,
-            errors=state.consecutive_errors,
-            metadata={"cancelled": state.cancelled},
-        )
+            mode_used, output_text, success, status = self.router.route_and_execute(
+                prompt, state=state, on_event=on_event
+            )
+
+            # Sync session messages with state
+            session.messages = list(state.messages)
+            self.session_store.save(session)
+
+            summary_text = output_text[:200] if output_text else ""
+            ev_status_type = EventType.SESSION_COMPLETED if success else EventType.SESSION_FAILED
+            if status == "cancelled":
+                ev_status_type = EventType.SESSION_CANCELLED
+
+            self.event_stream.publish(
+                Event.create(
+                    session_id=session_id,
+                    event_type=ev_status_type,
+                    payload={"status": status, "success": success, "summary": summary_text},
+                )
+            )
+
+            return HostResult(
+                session_id=session_id,
+                success=success,
+                status=status,
+                output=output_text,
+                summary=summary_text,
+                mode_used=mode_used,
+                iterations=state.iterations,
+                errors=state.consecutive_errors,
+                metadata={"cancelled": state.cancelled},
+            )
+        finally:
+            if sub_handle is not None:
+                self.event_stream.unsubscribe(sub_handle)
 
     def cancel_execution(self, session_id: str) -> bool:
         """
@@ -153,6 +223,13 @@ class HostController:
         if session_id in self._active_sessions:
             _, state = self._active_sessions[session_id]
             state.cancelled = True
+            self.event_stream.publish(
+                Event.create(
+                    session_id=session_id,
+                    event_type=EventType.SESSION_CANCELLED,
+                    payload={"requested": True},
+                )
+            )
             return True
         return False
 

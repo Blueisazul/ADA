@@ -34,12 +34,14 @@ class AgentLoop:
         max_context_chars: int = 100_000,
         max_tool_result_chars: int = 20_000,
         runtime: Optional[RuntimeProtocol] = None,
+        event_stream: Optional[Any] = None,
     ) -> None:
         self.model = model
         self.workspace = workspace
         self.max_iterations = max_iterations
         self.max_errors = max_errors
         self.on_event = on_event
+        self.event_stream = event_stream
         self.max_repeated_tool_calls = max_repeated_tool_calls
         self.verification = verification
         self.max_context_messages = max_context_messages
@@ -170,12 +172,23 @@ class AgentLoop:
 
     def _emit(self, event_type: str, message: str, data: dict[str, Any] | None = None) -> None:
         event = AgentEvent.make(event_type, message, data)
+        sid = self._active_state.session_id if hasattr(self, "_active_state") and self._active_state and hasattr(self._active_state, "session_id") else ""
         if hasattr(self, "_active_state") and self._active_state is not None:
             self._active_state.events.append(event)
         disp = self.dispatcher
         audit = getattr(disp, "audit", None)
         if audit is not None and hasattr(audit, "record_event"):
             audit.record_event(event_type, message, data)
+
+        if hasattr(self, "event_stream") and self.event_stream is not None:
+            from ada.events.models import Event
+            from ada.events.types import EventType
+            ev_type = _map_to_event_type(event_type)
+            payload = {"message": message}
+            if data:
+                payload.update(data)
+            self.event_stream.publish(Event.create(session_id=sid, event_type=ev_type, payload=payload))
+
         if self.on_event:
             self.on_event(event)
 
@@ -187,3 +200,22 @@ def _json_arguments(arguments: dict[str, Any]) -> str:
 def _tool_call_signature(name: str, arguments: dict[str, Any]) -> str:
     payload = json.dumps({"name": name, "arguments": arguments}, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _map_to_event_type(event_type: str) -> Any:
+    from ada.events.types import EventType
+    if event_type in ("tool_start", "tool_requested"):
+        return EventType.TOOL_CALL
+    elif event_type in ("tool_executed", "tool_result"):
+        return EventType.TOOL_RESULT
+    elif event_type in ("tool_error", "tool_rejected"):
+        return EventType.TOOL_ERROR
+    elif event_type == "verification_result":
+        return EventType.VERIFICATION_PASS
+    elif event_type in ("turn_start", "model_request"):
+        return EventType.STEP_START
+    elif event_type in ("completed", "model_response"):
+        return EventType.STEP_COMPLETE
+    elif event_type in ("error", "loop_termination"):
+        return EventType.ERROR
+    return EventType.STATE_CHANGE

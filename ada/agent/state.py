@@ -6,6 +6,7 @@ from ada.agent.events import AgentEvent, AgentTermination
 
 @dataclass
 class AgentState:
+    session_id: str = ""
     messages: list[dict[str, Any]] = field(default_factory=list)
     iterations: int = 0
     consecutive_errors: int = 0

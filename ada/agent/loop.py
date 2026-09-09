@@ -1,7 +1,7 @@
 from collections.abc import Callable
 import hashlib
 import json
-from typing import Any
+from typing import Any, Optional
 
 from ada.agent.compaction import compact_messages
 from ada.agent.context import build_system_prompt, mark_untrusted_result
@@ -9,13 +9,33 @@ from ada.agent.events import AgentEvent, AgentTermination
 from ada.agent.state import AgentState
 from ada.agent.verification import Verification
 from ada.models.base import ModelProvider
+from ada.runtime import AgentAction, LocalRuntime, RuntimeObservation, RuntimeProtocol
 from ada.tools.dispatcher import ToolDispatcher
 
 
 class AgentLoop:
-    def __init__(self, model: ModelProvider, dispatcher: ToolDispatcher, workspace: str, max_iterations: int = 12, max_errors: int = 3, on_event: Callable[[AgentEvent], None] | None = None, max_repeated_tool_calls: int = 3, verification: Verification | None = None, max_context_messages: int = 40, max_context_chars: int = 100_000, max_tool_result_chars: int = 20_000) -> None:
+    """
+    ADA 0.4 Agent Reasoning & Iteration Engine.
+    Decoupled from physical execution: Agent decides AgentActions, delegates execution
+    strictly to RuntimeProtocol, and interprets RuntimeObservations.
+    """
+
+    def __init__(
+        self,
+        model: ModelProvider,
+        dispatcher: Optional[ToolDispatcher] = None,
+        workspace: str = "",
+        max_iterations: int = 12,
+        max_errors: int = 3,
+        on_event: Optional[Callable[[AgentEvent], None]] = None,
+        max_repeated_tool_calls: int = 3,
+        verification: Optional[Verification] = None,
+        max_context_messages: int = 40,
+        max_context_chars: int = 100_000,
+        max_tool_result_chars: int = 20_000,
+        runtime: Optional[RuntimeProtocol] = None,
+    ) -> None:
         self.model = model
-        self.dispatcher = dispatcher
         self.workspace = workspace
         self.max_iterations = max_iterations
         self.max_errors = max_errors
@@ -25,9 +45,30 @@ class AgentLoop:
         self.max_context_messages = max_context_messages
         self.max_context_chars = max_context_chars
         self.max_tool_result_chars = max_tool_result_chars
-        self._active_state: AgentState | None = None
+        self._active_state: Optional[AgentState] = None
 
-    def run(self, user_message: str, state: AgentState | None = None) -> str:
+        # UNIFIED RUNTIME EXECUTION PATH:
+        # ToolDispatcher is wrapped inside LocalRuntime adapter if passed directly.
+        if runtime is not None:
+            self._runtime: RuntimeProtocol = runtime
+        elif dispatcher is not None:
+            self._runtime = LocalRuntime(dispatcher)
+        else:
+            raise ValueError("AgentLoop requires either a runtime or a dispatcher instance")
+
+    @property
+    def runtime(self) -> RuntimeProtocol:
+        """Returns the execution runtime boundary."""
+        return self._runtime
+
+    @property
+    def dispatcher(self) -> Any:
+        """Compatibility property returning underlying ToolDispatcher if wrapped in LocalRuntime."""
+        if hasattr(self._runtime, "dispatcher"):
+            return getattr(self._runtime, "dispatcher")
+        return self._runtime
+
+    def run(self, user_message: str, state: Optional[AgentState] = None) -> str:
         state = state or AgentState()
         self._active_state = state
         if not state.messages:
@@ -45,7 +86,10 @@ class AgentLoop:
                 self._emit("turn_start", f"Iteración {turn_iterations}", {"iteration": turn_iterations})
             self._emit("model_request", f"Iteración {turn_iterations}", {"iteration": turn_iterations})
             try:
-                response = self.model.complete(compact_messages(state.messages, self.max_context_messages, self.max_context_chars, self.max_tool_result_chars), self.dispatcher.definitions())
+                response = self.model.complete(
+                    compact_messages(state.messages, self.max_context_messages, self.max_context_chars, self.max_tool_result_chars),
+                    self._runtime.definitions()
+                )
             except Exception as error:
                 state.consecutive_errors += 1
                 turn_errors += 1
@@ -81,9 +125,15 @@ class AgentLoop:
                 self._emit("tool_requested", call.name, {"arguments": call.arguments, "repeat_count": count})
                 if count > self.max_repeated_tool_calls:
                     return self._terminate(state, "repeated_tool_call", False, f"Repeated identical call to {call.name}", turn_errors)
-                try:
-                    self._emit("tool_start", call.name, {"arguments": call.arguments})
-                    result = self.dispatcher.dispatch(call.name, call.arguments)
+
+                # --- AGENT DECIDES ACTION -> RUNTIME EXECUTES ACTION -> RUNTIME RETURNS OBSERVATION ---
+                action = AgentAction.create(tool_name=call.name, arguments=call.arguments, action_id=call.id)
+                self._emit("tool_start", call.name, {"arguments": call.arguments})
+
+                observation: RuntimeObservation = self._runtime.execute_action(action)
+
+                if observation.success:
+                    result = observation.output
                     if self.verification:
                         self.verification.record(call.name, result)
                     state.record_evidence({"tool": call.name, "success": True})
@@ -91,18 +141,20 @@ class AgentLoop:
                     state.messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": result_text})
                     self._emit("tool_executed", call.name, {"result": str(result)[:1000]})
                     self._emit("tool_result", call.name, {"result": str(result)[:1000]})
-                except Exception as error:
+                else:
                     state.consecutive_errors += 1
                     turn_errors += 1
-                    if isinstance(error, KeyError):
+                    err_msg = observation.error or "Unknown tool execution error"
+                    err_type = observation.error_type or "Error"
+                    if err_type in ("KeyError", "UnknownToolError"):
                         formatted_error = f"TOOL ERROR: Tool '{call.name}' is not registered in ToolRegistry. Please call only registered tools provided in the tool definitions (such as list_files, read_files, apply_patch, run_tests, search, git)."
                     else:
-                        formatted_error = f"TOOL ERROR executing '{call.name}': {error}"
-                    state.record_evidence({"tool": call.name, "success": False, "error": str(error)})
+                        formatted_error = f"TOOL ERROR executing '{call.name}': {err_msg}"
+                    state.record_evidence({"tool": call.name, "success": False, "error": err_msg})
                     state.messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": mark_untrusted_result(f"TOOL {call.name} ERROR", formatted_error)})
-                    self._emit("tool_rejected" if isinstance(error, PermissionError) else "tool_error", str(error), {"tool": call.name, "recoverable": turn_errors < self.max_errors})
+                    self._emit("tool_rejected" if err_type == "PermissionError" else "tool_error", err_msg, {"tool": call.name, "recoverable": turn_errors < self.max_errors})
                     if turn_errors >= self.max_errors:
-                        return self._terminate(state, "tool_error_limit", False, str(error), turn_errors)
+                        return self._terminate(state, "tool_error_limit", False, err_msg, turn_errors)
         return self._terminate(state, "iteration_limit", False, f"Maximum iterations reached: {self.max_iterations}", turn_errors)
 
     def _terminate(self, state: AgentState, reason: str, recoverable: bool, detail: str, errors: int = 0) -> str:
@@ -118,11 +170,10 @@ class AgentLoop:
 
     def _emit(self, event_type: str, message: str, data: dict[str, Any] | None = None) -> None:
         event = AgentEvent.make(event_type, message, data)
-        # Keep a local event trail for reconstruction without storing secrets in a separate channel.
-        # Tool payloads remain bounded by the event consumers and tool audit redaction.
         if hasattr(self, "_active_state") and self._active_state is not None:
             self._active_state.events.append(event)
-        audit = getattr(self.dispatcher, "audit", None)
+        disp = self.dispatcher
+        audit = getattr(disp, "audit", None)
         if audit is not None and hasattr(audit, "record_event"):
             audit.record_event(event_type, message, data)
         if self.on_event:

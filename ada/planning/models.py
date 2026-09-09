@@ -96,6 +96,11 @@ class PlanStep:
             result=data.get("result"),
         )
 
+    def to_task(self, project_id: str = "default_project") -> Any:
+        """Adapter method converting PlanStep DTO into a canonical domain Task."""
+        from ada.domain.task import Task
+        return Task.from_plan_step(self, project_id=project_id)
+
 
 @dataclass
 class PlanRevision:
@@ -167,6 +172,14 @@ class StructuredPlan:
             if step.id == clean_id:
                 return step
         return None
+
+    def to_task_tree(self, project_id: str = "default_project") -> Any:
+        """Adapter method converting StructuredPlan DTO into a canonical domain TaskTree."""
+        from ada.domain.task_tree import TaskTree
+        tree = TaskTree()
+        for step in self.steps:
+            tree.add_task(step.to_task(project_id=project_id))
+        return tree
 
     def to_dict(self) -> Dict[str, Any]:
         """Serializes StructuredPlan to a JSON-safe dictionary."""

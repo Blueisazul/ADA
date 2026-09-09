@@ -12,7 +12,7 @@ import typing
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from ada.executor import TaskExecutor
-from ada.orchestrator import OrchestrationResult, OrchestrationStatus, OrchestratorConfig, ProjectOrchestrator
+from ada.service.runtime import OrchestrationResult, OrchestrationStatus, OrchestratorConfig, ProjectOrchestrator
 from ada.planner import Planner
 from ada.project import Project
 from ada.service.contract import CONTRACT_VERSION, ServiceRequest, ServiceResponse, ServiceStatus

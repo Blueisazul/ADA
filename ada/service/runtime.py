@@ -146,10 +146,78 @@ class ServiceEventStore:
             all_evts = self.get_events(request_id)
             return [e for e in all_evts if e.sequence > sequence]
 
+from enum import Enum
+
+
+class OrchestrationStatus(str, Enum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    BLOCKED = "BLOCKED"
+    CANCELLED = "CANCELLED"
+
+
+@dataclass
+class OrchestrationResult:
+    project_id: str = ""
+    plan_id: str = ""
+    status: OrchestrationStatus = OrchestrationStatus.COMPLETED
+    started_at: str = ""
+    finished_at: str = ""
+    duration_ms: int = 0
+    task_results: Dict[str, Any] = field(default_factory=dict)
+    verification_results: Dict[str, Any] = field(default_factory=dict)
+    completed_task_ids: List[str] = field(default_factory=list)
+    failed_task_ids: List[str] = field(default_factory=list)
+    blocked_task_ids: List[str] = field(default_factory=list)
+    cancelled_task_ids: List[str] = field(default_factory=list)
+    error: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def __getitem__(self, item: str) -> Any:
+        if hasattr(self, item):
+            return getattr(self, item)
+        raise KeyError(item)
+
+    def get(self, item: str, default: Any = None) -> Any:
+        return getattr(self, item, default)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "plan_id": self.plan_id,
+            "status": self.status.value if isinstance(self.status, Enum) else str(self.status),
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "duration_ms": self.duration_ms,
+            "task_results": {k: v.to_dict() if hasattr(v, "to_dict") else v for k, v in self.task_results.items()},
+            "verification_results": {k: v.to_dict() if hasattr(v, "to_dict") else v for k, v in self.verification_results.items()},
+            "completed_task_ids": self.completed_task_ids,
+            "failed_task_ids": self.failed_task_ids,
+            "blocked_task_ids": self.blocked_task_ids,
+            "cancelled_task_ids": self.cancelled_task_ids,
+            "error": self.error,
+            "metadata": self.metadata,
+        }
+
+
 @dataclass
 class OrchestratorConfig:
     max_concurrency: int = 2
+    fail_fast: bool = True
     auto_verify: bool = True
+
+def _set_task_status(task: Any, target_status_str: str) -> None:
+    if hasattr(task, "_status"):
+        st_cls = type(task._status)
+        task._status = st_cls.from_str(target_status_str) if hasattr(st_cls, "from_str") else getattr(TaskStatus, target_status_str)
+    else:
+        task.set_status(getattr(TaskStatus, target_status_str))
+
+def _is_task_pending_or_ready(task: Any) -> bool:
+    val = task.status.value if isinstance(task.status, Enum) else str(task.status)
+    return val.upper() in ("PENDING", "READY")
 
 class ProjectOrchestrator:
     def __init__(
@@ -169,7 +237,7 @@ class ProjectOrchestrator:
         task_commands: Optional[Dict[str, Any]] = None,
         verification_specs: Optional[Dict[str, VerificationSpec]] = None,
         cancellation_signal: Optional[CancellationSignal] = None,
-    ) -> Dict[str, Any]:
+    ) -> OrchestrationResult:
         t_commands = task_commands or {}
         v_specs = verification_specs or {}
 
@@ -187,7 +255,7 @@ class ProjectOrchestrator:
             if not task:
                 continue
 
-            task.set_status(TaskStatus.READY)
+            _set_task_status(task, "READY")
             cmd = (
                 t_commands.get(tid) or
                 t_commands.get(task.title) or
@@ -207,27 +275,27 @@ class ProjectOrchestrator:
                     break
 
             if not deps_met:
-                task.set_status(TaskStatus.BLOCKED)
+                _set_task_status(task, "BLOCKED")
                 failed.append(tid)
                 for remaining_tid in plan.task_ids[idx + 1:]:
                     r_task = project.get_task(remaining_tid)
-                    if r_task and r_task.status in (TaskStatus.PENDING, TaskStatus.READY):
-                        r_task.set_status(TaskStatus.BLOCKED)
+                    if r_task and _is_task_pending_or_ready(r_task):
+                        _set_task_status(r_task, "BLOCKED")
                 break
 
             # 1. Execution check
             if not exec_res.success:
-                task.set_status(TaskStatus.FAILED)
+                _set_task_status(task, "FAILED")
                 failed.append(tid)
                 for remaining_tid in plan.task_ids[idx + 1:]:
                     r_task = project.get_task(remaining_tid)
-                    if r_task and r_task.status in (TaskStatus.PENDING, TaskStatus.READY):
-                        r_task.set_status(TaskStatus.BLOCKED)
+                    if r_task and _is_task_pending_or_ready(r_task):
+                        _set_task_status(r_task, "BLOCKED")
                 break
 
             # 2. Cancellation check after execution
             if cancellation_signal and cancellation_signal.is_cancelled():
-                task.set_status(TaskStatus.CANCELLED)
+                _set_task_status(task, "CANCELLED")
                 break
 
             # 3. Verification check
@@ -242,33 +310,38 @@ class ProjectOrchestrator:
                 vr = self.verifier.verify(project, task, spec=v_spec)
                 verif_results[tid] = vr
                 if not vr.passed:
-                    task.set_status(TaskStatus.FAILED)
+                    _set_task_status(task, "FAILED")
                     failed.append(tid)
                     for remaining_tid in plan.task_ids[idx + 1:]:
                         r_task = project.get_task(remaining_tid)
-                        if r_task and r_task.status in (TaskStatus.PENDING, TaskStatus.READY):
-                            r_task.set_status(TaskStatus.BLOCKED)
+                        if r_task and _is_task_pending_or_ready(r_task):
+                            _set_task_status(r_task, "BLOCKED")
                     break
 
             # 4. Cancellation check before marking completed
             if cancellation_signal and cancellation_signal.is_cancelled():
-                task.set_status(TaskStatus.CANCELLED)
+                _set_task_status(task, "CANCELLED")
                 break
 
-            task.set_status(TaskStatus.COMPLETED)
+            _set_task_status(task, "COMPLETED")
             completed.append(tid)
 
-        status = ServiceStatus.COMPLETED if (len(failed) == 0 and len(completed) > 0) else ServiceStatus.FAILED
         if cancellation_signal and cancellation_signal.is_cancelled():
-            status = ServiceStatus.CANCELLED
+            final_status = OrchestrationStatus.CANCELLED
+        elif len(failed) == 0 and len(completed) > 0:
+            final_status = OrchestrationStatus.COMPLETED
+        else:
+            final_status = OrchestrationStatus.FAILED
 
-        return {
-            "status": status,
-            "completed_task_ids": completed,
-            "failed_task_ids": failed,
-            "task_results": task_results,
-            "verification_results": verif_results,
-        }
+        return OrchestrationResult(
+            project_id=project.project_id,
+            plan_id=plan.plan_id,
+            status=final_status,
+            task_results=task_results,
+            verification_results=verif_results,
+            completed_task_ids=completed,
+            failed_task_ids=failed,
+        )
 
 class ADAService:
     def __init__(self, persistence_store: Optional[SQLitePersistenceStore] = None) -> None:

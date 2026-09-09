@@ -11,3 +11,9 @@ backups/
 
 # Exception for ADA vNext self-build benchmark workspace
 !experiments/ada-vnext/experiments/self-build-demo/workspace/
+
+# Backup and packaging build artifacts
+*.bak
+*.egg-info/
+dist/
+build/

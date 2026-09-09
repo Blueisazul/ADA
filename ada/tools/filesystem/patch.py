@@ -5,10 +5,25 @@ from ada.security.path_policy import resolve_workspace_path
 
 def apply_patch(workspace: Path, path: str, content: str, expected_old: str | None = None) -> str:
     target = resolve_workspace_path(workspace, path)
+    has_crlf = b"\r\n" in target.read_bytes() if target.exists() else False
     old = target.read_text(encoding="utf-8") if target.exists() else ""
-    if expected_old is not None and expected_old not in old:
-        raise ValueError("Patch precondition was not found")
-    updated = old.replace(expected_old, content, 1) if expected_old is not None else content
+    old_norm = old.replace("\r\n", "\n")
+
+    if expected_old is not None:
+        expected_old_norm = expected_old.replace("\r\n", "\n")
+        if expected_old_norm not in old_norm:
+            raise ValueError(
+                "Patch precondition was not found in target file. "
+                "The exact string in 'expected_old' does not match the file content. "
+                "Re-read the file with read_files and pass a smaller, unique single line as 'expected_old'."
+            )
+        content_norm = content.replace("\r\n", "\n")
+        updated_norm = old_norm.replace(expected_old_norm, content_norm, 1)
+    else:
+        updated_norm = content.replace("\r\n", "\n")
+
+    updated = updated_norm.replace("\n", "\r\n") if has_crlf else updated_norm
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(updated, encoding="utf-8")
+    with target.open("w", encoding="utf-8", newline="") as stream:
+        stream.write(updated)
     return f"Patched {path}"

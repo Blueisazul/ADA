@@ -56,3 +56,30 @@ class ToolTests(unittest.TestCase):
         audit.record("shell", {"command": "--api-key secret-value"}, "secret-value", True)
         text = (self.root / "secret.jsonl").read_text(encoding="utf-8")
         self.assertNotIn("secret-value", text)
+
+    def test_apply_patch_crlf_lf_normalization(self):
+        crlf_file = self.root / "src/crlf.py"
+        crlf_file.write_bytes(b"def func():\r\n    return 1\r\n")
+        apply_patch(self.root, "src/crlf.py", "def func():\n    return 2", expected_old="def func():\n    return 1")
+        self.assertEqual(crlf_file.read_bytes(), b"def func():\r\n    return 2\r\n")
+
+        lf_file = self.root / "src/lf.py"
+        lf_file.write_bytes(b"def func():\n    return 1\n")
+        apply_patch(self.root, "src/lf.py", "def func():\r\n    return 2", expected_old="def func():\r\n    return 1")
+        self.assertEqual(lf_file.read_bytes(), b"def func():\n    return 2\n")
+
+    def test_apply_patch_rejects_invalid_precondition(self):
+        with self.assertRaises(ValueError) as ctx:
+            apply_patch(self.root, "src/main.py", "content", expected_old="non_existent_precondition_string")
+        self.assertIn("Patch precondition was not found", str(ctx.exception))
+
+    def test_apply_patch_preserves_path_security(self):
+        with self.assertRaises(PermissionError):
+            apply_patch(self.root, "../outside.py", "content", expected_old=None)
+
+    def test_run_tests_prepends_unittest_module(self):
+        from ada.tools.execution.tests import run_tests
+        (self.root / "test_simple.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_pass(self): pass\n")
+        res = run_tests(self.root, arguments=("-v", "test_simple.py"))
+        self.assertEqual(res.returncode, 0)
+        self.assertNotIn("import _frozen_importlib", str(res))

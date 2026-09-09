@@ -16,8 +16,11 @@ def load_config(root: Path | None = None) -> AppConfig:
     return AppConfig(
         provider=os.getenv("ADA_PROVIDER", "ollama"),
         model=os.getenv("ADA_MODEL", "qwen3:8b"),
-        api_key=os.getenv("ADA_API_KEY") or os.getenv("OPENAI_API_KEY"),
-        base_url=os.getenv("ADA_BASE_URL"),
+        api_key=os.getenv("ADA_API_KEY") or os.getenv("OPENAI_API_KEY") or os.getenv("OLLAMA_API_KEY"),
+        base_url=os.getenv("ADA_BASE_URL") or os.getenv("OLLAMA_BASE_URL"),
+        router_mode=os.getenv("ADA_ROUTER_MODE"),
+        local_model=os.getenv("ADA_LOCAL_MODEL", "qwen3:8b"),
+        cloud_model=os.getenv("ADA_CLOUD_MODEL", "gpt-oss:20b"),
         workspace=(root / workspace).resolve() if not workspace.is_absolute() else workspace,
         session_db=(root / session_db).resolve() if not session_db.is_absolute() else session_db,
         max_iterations=max(1, int(os.getenv("ADA_MAX_ITERATIONS", "12"))),

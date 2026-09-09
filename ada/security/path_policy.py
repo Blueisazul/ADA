@@ -5,6 +5,11 @@ Conlines all filesystem path operations within the designated workspace root.
 
 from pathlib import Path
 
+
+def resolve_workspace(workspace: Path) -> Path:
+    return workspace.resolve()
+
+
 def resolve_workspace_path(root: Path, relative: str) -> Path:
     """
     Safely resolves a path relative to workspace root (or absolute path inside workspace).

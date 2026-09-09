@@ -94,8 +94,12 @@ class AgentLoop:
                 except Exception as error:
                     state.consecutive_errors += 1
                     turn_errors += 1
+                    if isinstance(error, KeyError):
+                        formatted_error = f"TOOL ERROR: Tool '{call.name}' is not registered in ToolRegistry. Please call only registered tools provided in the tool definitions (such as list_files, read_files, apply_patch, run_tests, search, git)."
+                    else:
+                        formatted_error = f"TOOL ERROR executing '{call.name}': {error}"
                     state.record_evidence({"tool": call.name, "success": False, "error": str(error)})
-                    state.messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": mark_untrusted_result(f"TOOL {call.name} ERROR", str(error))})
+                    state.messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": mark_untrusted_result(f"TOOL {call.name} ERROR", formatted_error)})
                     self._emit("tool_rejected" if isinstance(error, PermissionError) else "tool_error", str(error), {"tool": call.name, "recoverable": turn_errors < self.max_errors})
                     if turn_errors >= self.max_errors:
                         return self._terminate(state, "tool_error_limit", False, str(error), turn_errors)

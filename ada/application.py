@@ -1,10 +1,17 @@
 import os
 from pathlib import Path
+from typing import Any
 
 from ada.agent.loop import AgentLoop
 from ada.config.loader import load_config
 from ada.config.providers import ProviderConfigStore
+from ada.models.base import ModelProvider
 from ada.models.registry import create_provider
+from ada.models.router import ModelRouter
+from ada.orchestrator import PlanDrivenOrchestrator
+from ada.planning.adapter import ProviderLLMClientAdapter
+from ada.planning.planner import QwenPlanner
+from ada.planning.validator import PlanValidator
 from ada.security.capabilities import Capability
 from ada.security.path_policy import resolve_workspace
 from ada.security.permissions import Policy
@@ -24,9 +31,14 @@ from ada.tools.web.fetch import ControlledWebTool
 from ada.tools.web.search import JsonFileSearchProvider, normalize_search_results
 from ada.tools.registry import ToolRegistry
 from ada.tools.schemas import APPLY_PATCH, FETCH_WEB, GIT, LIST_FILES, READ_FILES, RUN_TESTS, SEARCH, SEARCH_WEB, SHELL
+from ada.verification.engine import VerificationEngine
 
 
-def build_application(root: Path | None = None, approval_callback=None, workspace_override: Path | None = None) -> tuple[AgentLoop, Path]:
+def _build_base_components(
+    root: Path | None = None,
+    approval_callback=None,
+    workspace_override: Path | None = None,
+) -> tuple[ModelProvider, ToolDispatcher, Path, Any]:
     config = load_config(root)
     profile = ProviderConfigStore(config.provider_config_path).get(os.getenv("ADA_PROVIDER_PROFILE", ""))
     provider = profile.provider if profile else config.provider
@@ -34,10 +46,26 @@ def build_application(root: Path | None = None, approval_callback=None, workspac
     base_url = profile.base_url if profile and profile.base_url else config.base_url
     api_key = os.getenv(profile.api_key_env) if profile and profile.api_key_env else config.api_key
     workspace = resolve_workspace(workspace_override or config.workspace)
-    policy = Policy(workspace_root=workspace, capabilities=frozenset({Capability.READ_FILES, Capability.WRITE_FILES, Capability.EXECUTE_COMMANDS, Capability.USE_GIT, Capability.ACCESS_NETWORK, Capability.QUERY_MODELS}))
+    policy = Policy(
+        workspace_root=workspace,
+        capabilities=frozenset({
+            Capability.READ_FILES,
+            Capability.WRITE_FILES,
+            Capability.EXECUTE_COMMANDS,
+            Capability.USE_GIT,
+            Capability.ACCESS_NETWORK,
+            Capability.QUERY_MODELS,
+        }),
+    )
     allowed_domains = tuple(item.strip().lower() for item in os.getenv("ADA_WEB_ALLOWED_DOMAINS", "").split(",") if item.strip())
     network_policy = NetworkPolicy(allowed_domains=allowed_domains)
-    web_tool = ControlledWebTool(network_policy, timeout_seconds=config.web_timeout, max_redirects=config.web_max_redirects, max_response_bytes=config.web_max_bytes, max_output_chars=config.web_max_chars)
+    web_tool = ControlledWebTool(
+        network_policy,
+        timeout_seconds=config.web_timeout,
+        max_redirects=config.web_max_redirects,
+        max_response_bytes=config.web_max_bytes,
+        max_output_chars=config.web_max_chars,
+    )
     search_provider = JsonFileSearchProvider(config.search_results_file)
     git_tool = GitTool(workspace, policy, config.command_timeout, config.max_output_chars)
     registry = ToolRegistry()
@@ -51,8 +79,41 @@ def build_application(root: Path | None = None, approval_callback=None, workspac
     registry.register(Tool("fetch_web", "Fetch HTTP/HTTPS content as untrusted external data.", FETCH_WEB, Capability.ACCESS_NETWORK, web_tool.fetch, lambda arguments: network_policy.requires_approval(arguments["url"])))
     registry.register(Tool("search_web", "Search configured sources and return untrusted URL results.", SEARCH_WEB, Capability.ACCESS_NETWORK, lambda query, max_results=config.search_max_results: normalize_search_results(query, search_provider, max_results, network_policy, max_duration_seconds=config.search_timeout, max_result_chars=config.search_max_result_chars)))
     dispatcher = ToolDispatcher(registry, policy, ApprovalManager(approval_callback), AuditLog(root_path(root, ".ada/audit.jsonl"), tuple(value for value in (api_key,) if value)))
-    model = create_provider(provider, model_name, api_key, base_url, config.model_timeout)
+    if config.router_mode:
+        local_p = create_provider("ollama-local", config.local_model, api_key, config.base_url, config.model_timeout)
+        cloud_p = create_provider("ollama-cloud", config.cloud_model, api_key, config.base_url, config.model_timeout)
+        model = ModelRouter(mode=config.router_mode, local_provider=local_p, cloud_provider=cloud_p)
+    else:
+        model = create_provider(provider, model_name, api_key, base_url, config.model_timeout)
+    return model, dispatcher, workspace, config
+
+
+def build_application(root: Path | None = None, approval_callback=None, workspace_override: Path | None = None) -> tuple[AgentLoop, Path]:
+    """Preserves 100% backward compatibility for existing callers expecting (AgentLoop, Path)."""
+    model, dispatcher, workspace, config = _build_base_components(root, approval_callback, workspace_override)
     return AgentLoop(model, dispatcher, str(workspace), config.max_iterations, config.max_errors), workspace
+
+
+def build_orchestrated_application(
+    root: Path | None = None,
+    approval_callback=None,
+    workspace_override: Path | None = None,
+) -> tuple[PlanDrivenOrchestrator, AgentLoop, Path]:
+    """Builds the complete production application stack with PlanDrivenOrchestrator."""
+    model, dispatcher, workspace, config = _build_base_components(root, approval_callback, workspace_override)
+    loop = AgentLoop(model, dispatcher, str(workspace), config.max_iterations, config.max_errors)
+    llm_adapter = ProviderLLMClientAdapter(model)
+    planner = QwenPlanner(llm_client=llm_adapter, workspace=workspace)
+    validator = PlanValidator()
+    verifier = VerificationEngine(workspace)
+    orchestrator = PlanDrivenOrchestrator(
+        planner=planner,
+        agent_loop=loop,
+        verification_engine=verifier,
+        validator=validator,
+        workspace=workspace,
+    )
+    return orchestrator, loop, workspace
 
 
 def root_path(root: Path | None, relative: str) -> Path:

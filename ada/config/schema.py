@@ -8,6 +8,9 @@ class AppConfig:
     model: str = "qwen3:8b"
     api_key: str | None = None
     base_url: str | None = None
+    router_mode: str | None = None
+    local_model: str = "qwen3:8b"
+    cloud_model: str = "gpt-oss:20b"
     workspace: Path = Path("workspace")
     session_db: Path = Path(".ada/sessions.sqlite3")
     max_iterations: int = 12

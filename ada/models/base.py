@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,7 @@ class ModelResponse:
     raw: Any = None
 
 
+@runtime_checkable
 class ModelProvider(Protocol):
     model: str
 

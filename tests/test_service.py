@@ -135,5 +135,41 @@ class TestADAService(unittest.TestCase):
                 )
 
 
+    def test_fix_3_project_orchestrator_returns_orchestration_result_regression(self):
+        """FIX 3 Regression: ProjectOrchestrator.run() returns OrchestrationResult dataclass."""
+        from ada.service.runtime import ProjectOrchestrator, OrchestrationResult, OrchestrationStatus
+        from ada.executor import TaskExecutor
+        from ada.verification import VerificationEngine
+        from ada.project import Project
+        from ada.planner import Plan
+
+        executor = TaskExecutor()
+        verifier = VerificationEngine()
+        orch = ProjectOrchestrator(executor=executor, verifier=verifier)
+
+        proj = Project.create(name="RegTestProj", workspace=str(self.workspace))
+        t1 = proj.add_task(title="Task 1", description="Check version")
+        plan = Plan.create(project_id=proj.project_id, objective="Check version", task_ids=[t1.task_id])
+
+        res = orch.run(project=proj, plan=plan)
+
+        self.assertIsInstance(res, OrchestrationResult)
+        self.assertIsInstance(res.status, OrchestrationStatus)
+        self.assertIsInstance(res.completed_task_ids, list)
+        self.assertIsInstance(res.failed_task_ids, list)
+        self.assertIsInstance(res.task_results, dict)
+        self.assertIsInstance(res.verification_results, dict)
+
+        # Confirm ADAService handles it without AttributeError
+        req = ServiceRequest(
+            request_id="req_reg_fix3",
+            objective="Regression test objective",
+            workspace=str(self.workspace),
+        )
+        resp = self.service.handle(request=req)
+        self.assertIsInstance(resp, ServiceResponse)
+        self.assertTrue(resp.success)
+
+
 if __name__ == "__main__":
     unittest.main()

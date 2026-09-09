@@ -4,9 +4,11 @@ from pathlib import Path
 
 from ada.agent.events import AgentEvent
 from ada.agent.state import AgentState
-from ada.application import build_application
+from ada.application import build_orchestrated_application
 from ada.config.loader import load_config
 from ada.config.providers import ProviderConfigStore, ProviderProfile
+from ada.orchestrator import format_orchestrator_result
+from ada.planning.policy import should_plan
 from ada.sessions.models import Session
 from ada.sessions.sqlite import SQLiteSessionStore
 
@@ -59,7 +61,7 @@ def main() -> None:
             print(f"\n[TOOL] {event.message}: {event.data}")
         elif event.type in {"tool_result", "tool_error", "error"}:
             print(f"\n[{event.type.upper()}] {event.message}")
-    loop, workspace = build_application(root, approve, args.workspace.resolve() if args.workspace else None)
+    orchestrator, loop, workspace = build_orchestrated_application(root, approve, args.workspace.resolve() if args.workspace else None)
     if args.check_connection:
         try:
             loop.model.check_connection()
@@ -101,7 +103,13 @@ def main() -> None:
         if prompt.strip().lower() in {"salir", "exit", "quit"}:
             break
         loop.on_event = show
-        print(f"\nADA > {loop.run(prompt, state)}")
+        if should_plan(prompt):
+            print(f"\n[MODO] Tarea planificada -> Orchestrator")
+            res = orchestrator.run_planned_task(prompt, state=state)
+            print(f"\nADA > {format_orchestrator_result(res)}")
+        else:
+            print(f"\n[MODO] Conversación directa -> AgentLoop")
+            print(f"\nADA > {loop.run(prompt, state)}")
         session.messages = state.messages
         session_store.save(session)
 

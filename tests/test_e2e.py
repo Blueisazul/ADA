@@ -10,7 +10,7 @@ from ada.task import Task, TaskStatus, TaskPriority
 from ada.planner import Planner, Plan
 from ada.executor import TaskExecutor, TaskExecutionResult, TaskExecutionRequest
 from ada.verification import VerificationEngine, VerificationResult, VerificationSpec, FileExistsCheck, CommandCheck
-from ada.orchestrator import ProjectOrchestrator, OrchestratorConfig, OrchestrationResult, OrchestrationStatus
+from ada.service.runtime import ProjectOrchestrator, OrchestratorConfig, OrchestrationResult, OrchestrationStatus
 from ada.tools.execution.sandbox_manager import SandboxManager, SandboxPolicy
 from ada.tools.execution.job import Win32JobManager
 

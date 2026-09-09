@@ -1,442 +1,299 @@
-"""
-Project Orchestrator for ADA (Phase 11.6).
-
-Orchestrates execution and verification of Tasks in a Project Plan.
-Manages DAG dependencies, task state transitions, thread concurrency,
-fail-fast behavior, and safe project cancellation.
-
-Pure coordination engine: does NOT invoke low-level process execution functions directly.
-"""
-
-from __future__ import annotations
-
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from enum import Enum
+from pathlib import Path
+from typing import Dict, List, Optional
 
-import threading
-import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
-
-from ada.task import TaskPriority, TaskStatus
-from ada.executor import TaskExecutionResult, TaskExecutor
-from ada.verification import VerificationEngine, VerificationResult, VerificationSpec
-
-if TYPE_CHECKING:
-    from ada.planner import Plan
-    from ada.project import Project
-    from ada.task import Task
-
-
-class OrchestrationStatus(Enum):
-    """Lifecycle and outcome states for a Project Orchestration run."""
-    PENDING = "PENDING"
-    RUNNING = "RUNNING"
-    COMPLETED = "COMPLETED"
-    FAILED = "FAILED"
-    BLOCKED = "BLOCKED"
-    CANCELLED = "CANCELLED"
-
-    @classmethod
-    def from_str(cls, value: Union[str, OrchestrationStatus]) -> OrchestrationStatus:
-        """Parses a string or enum into a valid OrchestrationStatus."""
-        if isinstance(value, cls):
-            return value
-        if not isinstance(value, str):
-            raise TypeError(f"OrchestrationStatus must be string or enum, got {type(value).__name__}")
-        cleaned = value.strip().upper()
-        try:
-            return cls[cleaned]
-        except KeyError:
-            allowed = [s.value for s in cls]
-            raise ValueError(f"Invalid OrchestrationStatus: '{value}'. Allowed: {allowed}") from None
+from ada.agent.loop import AgentLoop
+from ada.agent.state import AgentState
+from ada.core.models import Project, Task
+from ada.planning.models import (
+    PlanState,
+    PlanStepState,
+    PlanStep,
+    StructuredPlan,
+)
+from ada.planning.planner import QwenPlanner
+from ada.planning.validator import PlanValidator
+from ada.verification.engine import (
+    VerificationEngine,
+    VerificationSpec,
+    VerificationResult,
+    FileExistsCheck,
+)
 
 
-@dataclass(frozen=True)
-class OrchestratorConfig:
-    """Configuration options for ProjectOrchestrator."""
-    max_concurrency: int = 2
-    fail_fast: bool = True
-    auto_verify: bool = True
-
-    def __post_init__(self) -> None:
-        if self.max_concurrency < 1:
-            raise ValueError("max_concurrency must be at least 1")
-
-
-@dataclass(frozen=True)
-class OrchestrationResult:
-    """Structured result of a project orchestration run."""
-    project_id: str
-    plan_id: str
-    status: OrchestrationStatus
-    started_at: str
-    finished_at: str
-    duration_ms: int
-    task_results: Dict[str, TaskExecutionResult]
-    verification_results: Dict[str, VerificationResult]
-    completed_task_ids: List[str]
-    failed_task_ids: List[str]
-    blocked_task_ids: List[str]
-    cancelled_task_ids: List[str]
+@dataclass
+class StepExecutionResult:
+    step_id: str
+    status: PlanStepState
+    agent_output: str = ""
+    verification_result: Optional[VerificationResult] = None
     error: Optional[str] = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> Dict[str, Any]:
-        """Serializes OrchestrationResult to a dictionary."""
-        return {
-            "project_id": self.project_id,
-            "plan_id": self.plan_id,
-            "status": self.status.value,
-            "started_at": self.started_at,
-            "finished_at": self.finished_at,
-            "duration_ms": self.duration_ms,
-            "task_results": {tid: tr.to_dict() for tid, tr in self.task_results.items()},
-            "verification_results": {tid: vr.to_dict() for tid, vr in self.verification_results.items()},
-            "completed_task_ids": list(self.completed_task_ids),
-            "failed_task_ids": list(self.failed_task_ids),
-            "blocked_task_ids": list(self.blocked_task_ids),
-            "cancelled_task_ids": list(self.cancelled_task_ids),
-            "error": self.error,
-            "metadata": dict(self.metadata),
-        }
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> OrchestrationResult:
-        """Deserializes OrchestrationResult from a dictionary."""
-        task_res = {tid: TaskExecutionResult.from_dict(tr) for tid, tr in data.get("task_results", {}).items()}
-        verif_res = {tid: VerificationResult.from_dict(vr) for tid, vr in data.get("verification_results", {}).items()}
-        return cls(
-            project_id=data["project_id"],
-            plan_id=data["plan_id"],
-            status=OrchestrationStatus.from_str(data["status"]),
-            started_at=data.get("started_at", ""),
-            finished_at=data.get("finished_at", ""),
-            duration_ms=data.get("duration_ms", 0),
-            task_results=task_res,
-            verification_results=verif_res,
-            completed_task_ids=data.get("completed_task_ids", []),
-            failed_task_ids=data.get("failed_task_ids", []),
-            blocked_task_ids=data.get("blocked_task_ids", []),
-            cancelled_task_ids=data.get("cancelled_task_ids", []),
-            error=data.get("error"),
-            metadata=dict(data.get("metadata", {})),
-        )
 
 
-class ProjectOrchestrator:
+@dataclass
+class OrchestratorResult:
+    success: bool
+    status: PlanState
+    summary: str
+    executed_plan: StructuredPlan
+    step_results: Dict[str, StepExecutionResult]
+    revisions_count: int
+
+
+def format_orchestrator_result(result: OrchestratorResult) -> str:
+    """Formats OrchestratorResult cleanly for CLI output."""
+    lines = []
+    status_str = "ÉXITO" if result.success else f"FALLÓ ({result.status.value})"
+    lines.append("=== TAREA PLANIFICADA DETALLE DE EJECUCIÓN ===")
+    lines.append(f"Estado final: {status_str}")
+    if result.revisions_count > 0:
+        lines.append(f"Replanificaciones realizadas: {result.revisions_count}")
+
+    lines.append("\nPasos ejecutados:")
+    for step in result.executed_plan.steps:
+        st_res = result.step_results.get(step.id)
+        st_status = step.status.value
+        lines.append(f" - [{step.id}] {step.objective} -> Status: {st_status}")
+        if st_res and st_res.agent_output:
+            out_preview = st_res.agent_output.strip()
+            if len(out_preview) > 300:
+                out_preview = out_preview[:300] + "..."
+            lines.append(f"   Resultado del agente: {out_preview}")
+        if st_res and st_res.verification_result and not st_res.verification_result.passed:
+            lines.append(f"   Verificación fallida: {st_res.verification_result.summary}")
+
+    lines.append(f"\nResumen: {result.summary}")
+    return "\n".join(lines)
+
+
+
+class PlanDrivenOrchestrator:
     """
-    Central Orchestrator for ADA Projects.
-    Manages bounded thread concurrency, DAG task scheduling, TaskExecutor integration,
-    VerificationEngine integration, fail-fast / fail-continue policies, and clean cancellation.
+    Coordinates the high-level PLAN -> EXECUTE -> VERIFY -> REPLAN lifecycle.
+    Acts strictly as an orchestrator without directly executing tools or performing filesystem checks.
     """
 
     def __init__(
         self,
-        executor: Optional[TaskExecutor] = None,
-        verifier: Optional[VerificationEngine] = None,
-        config: Optional[OrchestratorConfig] = None,
+        planner: QwenPlanner,
+        agent_loop: AgentLoop,
+        verification_engine: VerificationEngine,
+        validator: PlanValidator,
+        workspace: Path,
+        max_plan_revisions: int = 3,
     ) -> None:
-        self._executor = executor or TaskExecutor()
-        self._verifier = verifier or VerificationEngine(executor=self._executor)
-        self._config = config or OrchestratorConfig()
-        self._cancelled = False
-        self._lock = threading.Lock()
+        self.planner = planner
+        self.agent_loop = agent_loop
+        self.verification_engine = verification_engine
+        self.validator = validator
+        self.workspace = Path(workspace).resolve()
+        self.max_plan_revisions = max_plan_revisions
 
-    def cancel(self) -> None:
-        """Flags the orchestrator to cancel the project run."""
-        with self._lock:
-            self._cancelled = True
+    def _get_ready_steps(self, plan: StructuredPlan) -> List[PlanStep]:
+        """Returns PENDING steps whose dependencies are all COMPLETED, sorted deterministically by ID."""
+        completed_ids = {s.id for s in plan.steps if s.status == PlanStepState.COMPLETED}
+        ready: List[PlanStep] = []
+        for step in plan.steps:
+            if step.status == PlanStepState.PENDING:
+                if all(dep in completed_ids for dep in step.dependencies):
+                    ready.append(step)
+        return sorted(ready, key=lambda s: s.id)
 
-    def run(
-        self,
-        project: Project,
-        plan: Plan,
-        verification_specs: Optional[Dict[str, VerificationSpec]] = None,
-        task_commands: Optional[Dict[str, Any]] = None,
-        cancellation_signal: Optional[Any] = None,
-    ) -> OrchestrationResult:
-        """
-        Orchestrates execution and verification of tasks in plan for project.
-        """
-        started_at = datetime.now(timezone.utc).isoformat()
-        start_mono = time.monotonic()
-
-        if cancellation_signal and hasattr(cancellation_signal, "register_callback"):
-            cancellation_signal.register_callback(self.cancel)
-
-        # 1. Validation
-        if project is None or not hasattr(project, "workspace"):
-            raise ValueError("Invalid Project instance")
-        if plan is None or not hasattr(plan, "task_ids"):
-            raise ValueError("Invalid Plan instance")
-        if plan.project_id != project.project_id:
-            raise ValueError(f"Plan project_id '{plan.project_id}' does not match Project '{project.project_id}'")
-
-        plan.validate(project)
-        # Preserve cancel() call if invoked prior to run()
-        if not hasattr(self, "_cancelled"):
-            self._cancelled = False
-
-        v_specs = verification_specs or {}
-        t_commands = task_commands or {}
-
-        plan_task_ids = list(plan.task_ids)
-
-        if self._cancelled:
-            for tid in plan_task_ids:
-                t = project.get_task(tid)
-                if t and t.status in (TaskStatus.PENDING, TaskStatus.READY):
-                    t.set_status(TaskStatus.CANCELLED)
-            now = datetime.now(timezone.utc).isoformat()
-            return OrchestrationResult(
-                project_id=project.project_id,
-                plan_id=plan.plan_id,
-                status=OrchestrationStatus.CANCELLED,
-                started_at=started_at,
-                finished_at=now,
-                duration_ms=0,
-                task_results={},
-                verification_results={},
-                completed_task_ids=[],
-                failed_task_ids=[],
-                blocked_task_ids=[],
-                cancelled_task_ids=list(plan_task_ids),
-                error="Orchestration cancelled before start",
-            )
-
-        if not plan_task_ids:
-            now = datetime.now(timezone.utc).isoformat()
-            return OrchestrationResult(
-                project_id=project.project_id,
-                plan_id=plan.plan_id,
-                status=OrchestrationStatus.COMPLETED,
-                started_at=started_at,
-                finished_at=now,
-                duration_ms=0,
-                task_results={},
-                verification_results={},
-                completed_task_ids=[],
-                failed_task_ids=[],
-                blocked_task_ids=[],
-                cancelled_task_ids=[],
-            )
-
-        # State tracking structures protected by lock
-        completed_task_ids: List[str] = []
-        failed_task_ids: List[str] = []
-        blocked_task_ids: List[str] = []
-        cancelled_task_ids: List[str] = []
-
-        task_results: Dict[str, TaskExecutionResult] = {}
-        verification_results: Dict[str, VerificationResult] = {}
-
-        scheduled_task_ids: Set[str] = set()
-
-        priority_rank = {
-            TaskPriority.CRITICAL: 0,
-            TaskPriority.HIGH: 1,
-            TaskPriority.NORMAL: 2,
-            TaskPriority.LOW: 3,
+    def _update_blocked_steps(self, plan: StructuredPlan) -> None:
+        """Marks PENDING steps as BLOCKED if any of their dependencies failed or were blocked."""
+        failed_or_blocked_ids = {
+            s.id for s in plan.steps
+            if s.status in (PlanStepState.FAILED, PlanStepState.BLOCKED, PlanStepState.CANCELLED)
         }
+        changed = True
+        while changed:
+            changed = False
+            for step in plan.steps:
+                if step.status == PlanStepState.PENDING:
+                    if any(dep in failed_or_blocked_ids for dep in step.dependencies):
+                        step.status = PlanStepState.BLOCKED
+                        failed_or_blocked_ids.add(step.id)
+                        changed = True
 
-        def get_eligible_tasks() -> List[str]:
-            """
-            Identifies tasks whose dependencies are completed.
-            Marks tasks as BLOCKED if a dependency failed or was blocked.
-            Returns deterministic sorted list of task_ids.
-            """
-            with self._lock:
-                if self._cancelled:
-                    return []
+    def _build_step_verification_spec(
+        self,
+        step: PlanStep,
+        verification_specs: Optional[Dict[str, VerificationSpec]],
+    ) -> VerificationSpec:
+        """Resolves the VerificationSpec for a given step."""
+        if verification_specs and step.id in verification_specs:
+            return verification_specs[step.id]
+        if step.affected_paths:
+            checks = [FileExistsCheck(p) for p in step.affected_paths if p]
+            return VerificationSpec(checks)
+        return VerificationSpec([])
 
-                eligible: List[str] = []
-                for tid in plan_task_ids:
-                    if tid in scheduled_task_ids or tid in completed_task_ids or tid in failed_task_ids or tid in blocked_task_ids or tid in cancelled_task_ids:
-                        continue
+    def run_planned_task(
+        self,
+        objective: str,
+        verification_specs: Optional[Dict[str, VerificationSpec]] = None,
+        state: Optional[AgentState] = None,
+        extra_context: str = "",
+    ) -> OrchestratorResult:
+        """
+        Executes a planned task using PLAN -> EXECUTE -> VERIFY -> REPLAN.
+        """
+        if not extra_context and state:
+            from ada.planning.policy import extract_conversation_context
+            extra_context = extract_conversation_context(state)
 
-                    task = project.get_task(tid)
-                    if not task:
-                        continue
+        if state and (not state.messages or state.messages[-1].get("content") != objective):
+            state.messages.append({"role": "user", "content": objective})
 
-                    deps = [dep for dep in task.dependencies if dep in plan_task_ids]
+        # Phase 1: Plan generation
+        initial_plan = self.planner.plan(objective, extra_context=extra_context)
+        self.validator.validate(initial_plan)
+        current_plan = initial_plan
+        current_plan.state = PlanState.RUNNING
 
-                    # If dependency failed, blocked, or cancelled -> mark task BLOCKED
-                    if any(dep in failed_task_ids or dep in blocked_task_ids or dep in cancelled_task_ids for dep in deps):
-                        blocked_task_ids.append(tid)
-                        if task.status not in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
-                            task.set_status(TaskStatus.BLOCKED)
-                        continue
+        step_results: Dict[str, StepExecutionResult] = {}
+        revisions_count = 0
 
-                    if all(dep in completed_task_ids for dep in deps):
-                        eligible.append(tid)
+        while current_plan.state in (PlanState.RUNNING, PlanState.REPLANNING):
+            self._update_blocked_steps(current_plan)
+            ready_steps = self._get_ready_steps(current_plan)
 
-                # Deterministic sort: priority rank first, then task_id
-                eligible.sort(key=lambda t_id: (priority_rank.get(project.get_task(t_id).priority, 2), t_id))
-                return eligible
+            if not ready_steps:
+                all_completed = all(s.status == PlanStepState.COMPLETED for s in current_plan.steps)
+                if all_completed and current_plan.steps:
+                    current_plan.state = PlanState.COMPLETED
+                else:
+                    current_plan.state = PlanState.FAILED
+                break
 
-        max_workers = self._config.max_concurrency
-        error_message: Optional[str] = None
+            current_step = ready_steps[0]
+            current_step.status = PlanStepState.RUNNING
+            current_step.attempts += 1
 
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            active_futures: Dict[Future[Tuple[str, Optional[TaskExecutionResult], Optional[VerificationResult], Optional[str]]], str] = {}
+            # 1. EXECUTE via AgentLoop
+            agent_output = self.agent_loop.run(current_step.objective, state=state)
 
-            while True:
-                with self._lock:
-                    if self._cancelled:
-                        for tid in plan_task_ids:
-                            if tid not in scheduled_task_ids and tid not in completed_task_ids and tid not in failed_task_ids and tid not in blocked_task_ids and tid not in cancelled_task_ids:
-                                cancelled_task_ids.append(tid)
-                                t = project.get_task(tid)
-                                if t and t.status in (TaskStatus.PENDING, TaskStatus.READY):
-                                    t.set_status(TaskStatus.CANCELLED)
+            # Check if AgentLoop terminated prematurely with error
+            if hasattr(self.agent_loop, "_active_state") and self.agent_loop._active_state:
+                st = self.agent_loop._active_state
+                if st.termination and st.termination.reason != "completed":
+                    current_step.status = PlanStepState.FAILED
+                    current_step.last_error = f"AgentLoop terminated: {st.termination.reason} - {st.termination.detail}"
+                    step_results[current_step.id] = StepExecutionResult(
+                        step_id=current_step.id,
+                        status=PlanStepState.FAILED,
+                        agent_output=agent_output,
+                        error=current_step.last_error,
+                    )
+                    self._update_blocked_steps(current_plan)
+
+                    # Trigger replan for execution failure if budget remains
+                    if revisions_count < self.max_plan_revisions:
+                        current_plan.state = PlanState.REPLANNING
+                        evidence = f"Step '{current_step.id}' execution failed: {current_step.last_error}"
+                        try:
+                            revised = self.planner.replan(
+                                previous_plan=current_plan,
+                                failed_step=current_step,
+                                evidence=evidence,
+                                reason=current_step.last_error,
+                            )
+                            self._merge_completed_steps(current_plan, revised)
+                            self.validator.validate(revised)
+                            current_plan = revised
+                            current_plan.state = PlanState.RUNNING
+                            revisions_count += 1
+                        except Exception as replan_err:
+                            current_plan.state = PlanState.FAILED
+                            current_plan.metadata["replan_error"] = str(replan_err)
+                            break
+                    else:
+                        current_plan.state = PlanState.FAILED
+                        current_plan.metadata["failure_reason"] = "MAX_REVISIONS_EXCEEDED"
                         break
+                    continue
 
-                # 1. Schedule eligible tasks up to max_concurrency
-                eligible = get_eligible_tasks()
+            # 2. VERIFY via VerificationEngine
+            project = Project(name="ADA Workspace", workspace=str(self.workspace))
+            task = Task(
+                task_id=current_step.id,
+                project_id=project.project_id,
+                title=current_step.objective,
+                description=", ".join(current_step.verification_criteria),
+            )
+            step_vspec = self._build_step_verification_spec(current_step, verification_specs)
+            v_res = self.verification_engine.verify(project=project, task=task, spec=step_vspec)
 
-                with self._lock:
-                    while eligible and len(active_futures) < max_workers and not self._cancelled:
-                        tid = eligible.pop(0)
-                        scheduled_task_ids.add(tid)
-                        task = project.get_task(tid)
+            step_results[current_step.id] = StepExecutionResult(
+                step_id=current_step.id,
+                status=PlanStepState.COMPLETED if v_res.passed else PlanStepState.FAILED,
+                agent_output=agent_output,
+                verification_result=v_res,
+            )
 
-                        if task.status == TaskStatus.PENDING:
-                            task.set_status(TaskStatus.READY)
-
-                        cmd = t_commands.get(tid, ["python", "--version"])
-                        v_spec = v_specs.get(tid)
-
-                        future = pool.submit(
-                            self._execute_and_verify_single_task,
-                            project,
-                            task,
-                            cmd,
-                            v_spec,
-                        )
-                        active_futures[future] = tid
-
-                if not active_futures:
-                    with self._lock:
-                        processed = len(completed_task_ids) + len(failed_task_ids) + len(blocked_task_ids) + len(cancelled_task_ids)
-                        if processed >= len(plan_task_ids) or self._cancelled:
-                            break
-
-                        # Check for remaining unprocessed tasks
-                        unprocessed = [tid for tid in plan_task_ids if tid not in completed_task_ids and tid not in failed_task_ids and tid not in blocked_task_ids and tid not in cancelled_task_ids]
-                        if unprocessed:
-                            for tid in unprocessed:
-                                blocked_task_ids.append(tid)
-                                t = project.get_task(tid)
-                                if t and t.status not in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
-                                    t.set_status(TaskStatus.BLOCKED)
-                            break
-
-                # 2. Wait for at least one future to finish
-                done, _ = wait(active_futures.keys(), return_when=FIRST_COMPLETED)
-
-                for future in done:
-                    tid = active_futures.pop(future)
-                    try:
-                        t_id, exec_res, verif_res, err_str = future.result()
-                        with self._lock:
-                            if exec_res:
-                                task_results[t_id] = exec_res
-                            if verif_res:
-                                verification_results[t_id] = verif_res
-
-                            exec_ok = bool(exec_res and exec_res.success)
-                            verif_ok = bool(verif_res.passed) if verif_res else True
-
-                            if exec_ok and verif_ok:
-                                completed_task_ids.append(t_id)
-                                task_obj = project.get_task(t_id)
-                                if task_obj and task_obj.status != TaskStatus.COMPLETED:
-                                    task_obj.set_status(TaskStatus.COMPLETED)
-                            else:
-                                failed_task_ids.append(t_id)
-                                task_obj = project.get_task(t_id)
-                                if task_obj and task_obj.status != TaskStatus.FAILED:
-                                    task_obj.set_status(TaskStatus.FAILED)
-                                if self._config.fail_fast:
-                                    error_message = f"Task '{t_id}' failed execution or verification (fail_fast=True)"
-                                    # Mark unstarted tasks as blocked
-                                    for un_id in plan_task_ids:
-                                        if un_id not in scheduled_task_ids and un_id not in completed_task_ids and un_id not in failed_task_ids and un_id not in blocked_task_ids and un_id not in cancelled_task_ids:
-                                            blocked_task_ids.append(un_id)
-                                            t = project.get_task(un_id)
-                                            if t and t.status not in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
-                                                t.set_status(TaskStatus.BLOCKED)
-                    except Exception as ex:
-                        with self._lock:
-                            failed_task_ids.append(tid)
-                            error_message = f"Worker exception on task '{tid}': {ex}"
-
-        # 3. Finalize Status
-        finished_at = datetime.now(timezone.utc).isoformat()
-        duration_ms = int((time.monotonic() - start_mono) * 1000)
-
-        with self._lock:
-            if self._cancelled:
-                final_status = OrchestrationStatus.CANCELLED
-            elif failed_task_ids:
-                final_status = OrchestrationStatus.FAILED
-            elif blocked_task_ids and len(completed_task_ids) < len(plan_task_ids):
-                final_status = OrchestrationStatus.BLOCKED
+            if v_res.passed:
+                current_step.status = PlanStepState.COMPLETED
+                current_step.result = agent_output
             else:
-                final_status = OrchestrationStatus.COMPLETED
+                current_step.status = PlanStepState.FAILED
+                current_step.last_error = f"Verification failed: {v_res.summary}"
+                self._update_blocked_steps(current_plan)
 
-        return OrchestrationResult(
-            project_id=project.project_id,
-            plan_id=plan.plan_id,
-            status=final_status,
-            started_at=started_at,
-            finished_at=finished_at,
-            duration_ms=duration_ms,
-            task_results=task_results,
-            verification_results=verification_results,
-            completed_task_ids=completed_task_ids,
-            failed_task_ids=failed_task_ids,
-            blocked_task_ids=blocked_task_ids,
-            cancelled_task_ids=cancelled_task_ids,
-            error=error_message,
-            metadata={
-                "max_concurrency": max_workers,
-                "fail_fast": self._config.fail_fast,
-                "auto_verify": self._config.auto_verify,
-            },
+                # 3. REPLAN if verification failed and budget remains
+                if revisions_count < self.max_plan_revisions:
+                    current_plan.state = PlanState.REPLANNING
+                    failed_details = [
+                        f" - [{chk.name}] FAILED: {chk.details}"
+                        for chk in v_res.checks if not chk.passed
+                    ]
+                    evidence = (
+                        f"Step '{current_step.id}' ({current_step.objective}) failed verification.\n"
+                        f"Summary: {v_res.summary}\n"
+                        f"Details: {v_res.details}\n"
+                        f"Failed Checks:\n" + "\n".join(failed_details)
+                    )
+                    reason = f"Verification check failed: {v_res.summary}"
+
+                    try:
+                        revised = self.planner.replan(
+                            previous_plan=current_plan,
+                            failed_step=current_step,
+                            evidence=evidence,
+                            reason=reason,
+                        )
+                        self._merge_completed_steps(current_plan, revised)
+                        self.validator.validate(revised)
+                        current_plan = revised
+                        current_plan.state = PlanState.RUNNING
+                        revisions_count += 1
+                    except Exception as replan_err:
+                        current_plan.state = PlanState.FAILED
+                        current_plan.metadata["replan_error"] = str(replan_err)
+                        break
+                else:
+                    current_plan.state = PlanState.FAILED
+                    current_plan.metadata["failure_reason"] = "MAX_REVISIONS_EXCEEDED"
+                    break
+
+        success = (current_plan.state == PlanState.COMPLETED)
+        summary = "Planned task completed successfully." if success else f"Orchestrator finished with state {current_plan.state.value}."
+
+        return OrchestratorResult(
+            success=success,
+            status=current_plan.state,
+            summary=summary,
+            executed_plan=current_plan,
+            step_results=step_results,
+            revisions_count=revisions_count,
         )
 
-    def _execute_and_verify_single_task(
-        self,
-        project: Project,
-        task: Task,
-        command: Any,
-        verification_spec: Optional[VerificationSpec],
-        cancellation_signal: Optional[Any] = None,
-    ) -> Tuple[str, Optional[TaskExecutionResult], Optional[VerificationResult], Optional[str]]:
-        """
-        Executes a single task via TaskExecutor, then runs VerificationEngine if auto_verify enabled.
-        """
-        exec_res: Optional[TaskExecutionResult] = None
-        verif_res: Optional[VerificationResult] = None
-        err_str: Optional[str] = None
-
-        try:
-            exec_res = self._executor.execute(project=project, task=task, request=command, auto_complete=False, cancellation_signal=cancellation_signal)
-        except Exception as ex:
-            err_str = f"Execution exception: {ex}"
-
-        if exec_res and exec_res.success and not getattr(exec_res, 'cancelled', False) and self._config.auto_verify:
-            try:
-                verif_res = self._verifier.verify(
-                    project=project,
-                    task=task,
-                    execution_result=exec_res,
-                    spec=verification_spec,
-                )
-            except Exception as vex:
-                err_str = f"Verification exception: {vex}"
-
-        return task.task_id, exec_res, verif_res, err_str
+    def _merge_completed_steps(self, previous_plan: StructuredPlan, revised_plan: StructuredPlan) -> None:
+        """Preserves COMPLETED step states from previous plan into revised plan."""
+        completed_steps = {s.id: s for s in previous_plan.steps if s.status == PlanStepState.COMPLETED}
+        for step_id, comp_step in completed_steps.items():
+            existing = revised_plan.get_step(step_id)
+            if existing:
+                existing.status = PlanStepState.COMPLETED
+                existing.result = comp_step.result
+            else:
+                revised_plan.steps.insert(0, comp_step)

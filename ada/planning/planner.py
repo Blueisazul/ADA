@@ -30,8 +30,8 @@ CRITICAL RULES:
 1. Output MUST be a valid JSON object only. No markdown prose around the JSON.
 2. Step IDs must be unique strings like "step_1", "step_2", "step_3".
 3. Step dependencies must reference valid preceding step IDs (no cycles, no self-dependencies).
-4. allowed_tools must ONLY contain valid tools from: "list_files", "read_file", "search_text", "inspect_symbol", "run_test". Always include "read_file", "search_text", and "run_test" for code inspection and verification.
-5. NEVER request arbitrary shell execution or forbidden tool names like "shell", "cmd", "exec", "powershell".
+4. allowed_tools must ONLY contain valid tools from: "read_files", "list_files", "search", "apply_patch", "run_tests", "shell", "git". Always include "read_files", "search", and "run_tests" for code inspection and verification.
+5. NEVER request forbidden tool names like "cmd", "exec", "powershell".
 6. verification_criteria must be a non-empty list of criteria strings describing how step completion is verified.
 
 JSON FORMAT SCHEMA:
@@ -42,7 +42,7 @@ JSON FORMAT SCHEMA:
       "id": "step_1",
       "objective": "<string>",
       "dependencies": [],
-      "allowed_tools": ["list_files", "read_file", "search_text", "run_test"],
+      "allowed_tools": ["list_files", "read_files", "search", "run_tests"],
       "affected_paths": ["calculator.py"],
       "verification_criteria": ["Current divide behavior analyzed"]
     },
@@ -50,7 +50,7 @@ JSON FORMAT SCHEMA:
       "id": "step_2",
       "objective": "<string>",
       "dependencies": ["step_1"],
-      "allowed_tools": ["read_file", "search_text", "run_test"],
+      "allowed_tools": ["read_files", "search", "run_tests"],
       "affected_paths": ["calculator.py"],
       "verification_criteria": ["Correct return value implemented"]
     }
@@ -83,13 +83,23 @@ class QwenPlanner:
             raise PlanValidationError("Objective must be a non-empty string.")
 
         clean_obj = objective.strip()
-        bounded_ctx = extra_context.strip() if extra_context else ""
+        extra_ctx_str = extra_context.strip() if extra_context else ""
 
-        if not bounded_ctx and self.context_builder:
+        builder_ctx_str = ""
+        if self.context_builder:
             try:
-                bounded_ctx = self.context_builder.build_context_summary(clean_obj)
+                builder_ctx_str = self.context_builder.build_context_summary(clean_obj).strip()
             except Exception:
-                bounded_ctx = ""
+                builder_ctx_str = ""
+
+        if extra_ctx_str and builder_ctx_str:
+            bounded_ctx = f"{extra_ctx_str}\n\n{builder_ctx_str}"
+        elif extra_ctx_str:
+            bounded_ctx = extra_ctx_str
+        elif builder_ctx_str:
+            bounded_ctx = builder_ctx_str
+        else:
+            bounded_ctx = ""
 
         prompt = (
             f"{SYSTEM_PLANNING_PROMPT}\n\n"
@@ -112,7 +122,7 @@ class QwenPlanner:
                     id="step_1",
                     objective=f"Analyze and implement: {clean_obj}",
                     dependencies=[],
-                    allowed_tools=["list_files", "read_file", "search_text", "run_test"],
+                    allowed_tools=["list_files", "read_files", "search", "run_tests"],
                     affected_paths=[],
                     verification_criteria=["Independent verification passes"],
                 )
@@ -164,7 +174,7 @@ class QwenPlanner:
                     id="step_replan_1",
                     objective=f"Corrected step for objective: {previous_plan.goal}",
                     dependencies=[],
-                    allowed_tools=["list_files", "read_file", "search_text", "run_test"],
+                    allowed_tools=["list_files", "read_files", "search", "run_tests"],
                     affected_paths=failed_step.affected_paths,
                     verification_criteria=["Corrected implementation verified"],
                 )

@@ -13,12 +13,14 @@ class OpenAICompatibleProvider:
     def __init__(self, model: str, api_key: str | None, base_url: str | None = None, timeout: float = 60.0) -> None:
         self.model = model
         self.base_url = base_url
+        self.api_key = api_key
+        self.timeout = timeout
         self.client = OpenAI(api_key=api_key or "local", base_url=base_url, timeout=timeout)
 
     def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> ModelResponse:
         kwargs: dict[str, Any] = {"model": self.model, "messages": messages}
         if tools:
-            kwargs["tools"] = tools
+            kwargs["tools"] = _format_tools_for_openai(tools)
             kwargs["tool_choice"] = "auto"
         response = self.client.chat.completions.create(**kwargs)
         message = response.choices[0].message
@@ -71,3 +73,22 @@ def _parse_arguments(value: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError("Tool arguments must be a JSON object")
     return parsed
+
+
+def _format_tools_for_openai(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    formatted: list[dict[str, Any]] = []
+    for tool in tools:
+        if isinstance(tool, dict) and "type" in tool and "function" in tool:
+            formatted.append(tool)
+        elif isinstance(tool, dict) and "name" in tool:
+            formatted.append({
+                "type": "function",
+                "function": {
+                    "name": tool["name"],
+                    "description": tool.get("description", ""),
+                    "parameters": tool.get("parameters", tool.get("argument_schema", tool.get("input_schema", {}))),
+                },
+            })
+        else:
+            formatted.append(tool)
+    return formatted

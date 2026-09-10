@@ -16,6 +16,7 @@ from ada.security.capabilities import Capability
 from ada.security.path_policy import resolve_workspace
 from ada.security.permissions import Policy
 from ada.security.network_policy import NetworkPolicy
+from ada.security.policy_engine import PolicyEngine
 from ada.tools.approvals import ApprovalManager
 from ada.tools.audit import AuditLog
 from ada.tools.base import Tool
@@ -78,7 +79,14 @@ def _build_base_components(
     registry.register(Tool("git", "Inspect the authorized Git workspace or create a reviewed branch.", GIT, Capability.USE_GIT, git_tool.execute, lambda arguments: arguments.get("operation") == "create_branch"))
     registry.register(Tool("fetch_web", "Fetch HTTP/HTTPS content as untrusted external data.", FETCH_WEB, Capability.ACCESS_NETWORK, web_tool.fetch, lambda arguments: network_policy.requires_approval(arguments["url"])))
     registry.register(Tool("search_web", "Search configured sources and return untrusted URL results.", SEARCH_WEB, Capability.ACCESS_NETWORK, lambda query, max_results=config.search_max_results: normalize_search_results(query, search_provider, max_results, network_policy, max_duration_seconds=config.search_timeout, max_result_chars=config.search_max_result_chars)))
-    dispatcher = ToolDispatcher(registry, policy, ApprovalManager(approval_callback), AuditLog(root_path(root, ".ada/audit.jsonl"), tuple(value for value in (api_key,) if value)))
+    policy_engine = PolicyEngine(policy)
+    dispatcher = ToolDispatcher(
+        registry,
+        policy,
+        ApprovalManager(approval_callback),
+        AuditLog(root_path(root, ".ada/audit.jsonl"), tuple(value for value in (api_key,) if value)),
+        policy_engine=policy_engine,
+    )
     if config.router_mode:
         local_p = create_provider("ollama-local", config.local_model, api_key, config.base_url, config.model_timeout)
         cloud_p = create_provider("ollama-cloud", config.cloud_model, api_key, config.base_url, config.model_timeout)

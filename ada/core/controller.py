@@ -20,6 +20,7 @@ from ada.events.stream import EventStream, SubscriptionHandle
 from ada.events.types import EventType
 from ada.orchestrator import PlanDrivenOrchestrator
 from ada.runtime.action import AgentAction
+from ada.security.modes import ModeRegistry
 from ada.sessions.models import Session
 from ada.sessions.sqlite import SQLiteSessionStore
 
@@ -104,6 +105,10 @@ class HostController:
         Starts or resumes a session. Loads existing history from SessionStore if session_id is provided.
         Returns the canonical SessionState.
         """
+        clean_mode = (mode or "CODE").strip().upper()
+        if not ModeRegistry.has(clean_mode):
+            raise ValueError(f"Invalid mode '{mode}'. Mode must be registered in ModeRegistry.")
+
         existing_session = None
         if session_id:
             existing_session = self.session_store.load(session_id)
@@ -118,19 +123,71 @@ class HostController:
         state.session_id = session.session_id
         state.messages = list(session.messages)
 
-        # Update active mode on canonical SessionState
-        session.state.active_mode = mode
+        # Update active mode on canonical SessionState & sync dispatcher
+        session.state.active_mode = clean_mode
         self._active_sessions[session.session_id] = (session, state)
+        if hasattr(self.loop, "dispatcher") and self.loop.dispatcher:
+            self.loop.dispatcher.active_mode = clean_mode
+            self.loop.dispatcher.active_session_id = session.session_id
 
         # Persist session initial state & emit SESSION_STARTED
         self.session_store.save(session)
-        self.event_stream.publish(
-            Event.create(
-                session_id=session.session_id,
-                event_type=EventType.SESSION_STARTED,
-                payload={"mode": mode, "workspace_path": str(self.workspace)},
+        try:
+            self.event_stream.publish(
+                Event.create(
+                    session_id=session.session_id,
+                    event_type=EventType.SESSION_STARTED,
+                    payload={"mode": clean_mode, "workspace_path": str(self.workspace)},
+                )
             )
-        )
+        except Exception:
+            pass
+        return session.state
+
+    def set_session_mode(self, session_id: str, mode: str) -> SessionState:
+        """
+        Formally updates active mode on SessionState, persists change, and emits STATE_CHANGE event.
+        Raises ValueError if mode is invalid or session not found.
+        """
+        clean_mode = (mode or "").strip().upper()
+        if not ModeRegistry.has(clean_mode):
+            raise ValueError(f"Invalid mode '{mode}'. Mode must be registered in ModeRegistry.")
+
+        if session_id in self._active_sessions:
+            session, state = self._active_sessions[session_id]
+        else:
+            session = self.session_store.load(session_id)
+            if session is None:
+                raise ValueError(f"Session not found: {session_id}")
+            state = AgentState()
+            state.session_id = session_id
+            state.messages = list(session.messages)
+            self._active_sessions[session_id] = (session, state)
+
+        old_mode = session.state.active_mode
+        session.state.active_mode = clean_mode
+
+        if hasattr(self.loop, "dispatcher") and self.loop.dispatcher:
+            self.loop.dispatcher.active_mode = clean_mode
+            self.loop.dispatcher.active_session_id = session_id
+
+        self.session_store.save(session)
+
+        try:
+            self.event_stream.publish(
+                Event.create(
+                    session_id=session_id,
+                    event_type=EventType.STATE_CHANGE,
+                    payload={
+                        "change_type": "mode_changed",
+                        "old_mode": old_mode,
+                        "new_mode": clean_mode,
+                    },
+                )
+            )
+        except Exception:
+            pass
+
         return session.state
 
     def send_message(
@@ -145,7 +202,6 @@ class HostController:
         Legacy on_event callbacks are adapted via temporary session-isolated EventStream subscription.
         """
         if session_id not in self._active_sessions:
-            # Attempt lazy load
             loaded = self.session_store.load(session_id)
             if loaded is None:
                 raise ValueError(f"Session not found: {session_id}")
@@ -157,7 +213,11 @@ class HostController:
         session, state = self._active_sessions[session_id]
         state.session_id = session_id
 
-        # Temporary subscription for legacy on_event adapter
+        # Sync active mode on dispatcher before execution
+        if hasattr(self.loop, "dispatcher") and self.loop.dispatcher:
+            self.loop.dispatcher.active_mode = session.state.active_mode
+            self.loop.dispatcher.active_session_id = session_id
+
         sub_handle = None
         if on_event:
             def legacy_adapter(evt: Event) -> None:
@@ -183,7 +243,6 @@ class HostController:
                 prompt, state=state, on_event=on_event
             )
 
-            # Sync session messages with state
             session.messages = list(state.messages)
             self.session_store.save(session)
 
@@ -216,10 +275,6 @@ class HostController:
                 self.event_stream.unsubscribe(sub_handle)
 
     def cancel_execution(self, session_id: str) -> bool:
-        """
-        Cooperative cancellation request. Sets state.cancelled = True on active session.
-        Returns True if cancellation signal was set, False if session not found.
-        """
         if session_id in self._active_sessions:
             _, state = self._active_sessions[session_id]
             state.cancelled = True
@@ -234,24 +289,20 @@ class HostController:
         return False
 
     def close_session(self, session_id: str) -> None:
-        """Flushes session state to SessionStore and closes active handle."""
         if session_id in self._active_sessions:
             session, _ = self._active_sessions.pop(session_id)
             self.session_store.save(session)
 
     def get_session(self, session_id: str) -> Optional[SessionState]:
-        """Returns canonical SessionState for a session_id, or None if not found."""
         if session_id in self._active_sessions:
             return self._active_sessions[session_id][0].state
         loaded = self.session_store.load(session_id)
         return loaded.state if loaded else None
 
     def list_sessions(self) -> List[str]:
-        """Lists all session ids stored in SessionStore."""
         return self.session_store.list_ids()
 
     def check_connection(self) -> Dict[str, Any]:
-        """Verifies the model provider connection."""
         try:
             self.loop.model.check_connection()
             model_name = getattr(self.loop.model, "model", "configured model")
@@ -260,7 +311,6 @@ class HostController:
             return {"status": "error", "error": str(error)}
 
     def fetch_web(self, url: str) -> str:
-        """Convenience method for web fetch tool."""
         res = self.loop.runtime.execute_action(
             AgentAction.create("fetch_web", {"url": url, "purpose": "CLI connectivity check"})
         )
@@ -269,7 +319,6 @@ class HostController:
         raise RuntimeError(res.error or "Web fetch failed")
 
     def search_web(self, query: str) -> str:
-        """Convenience method for web search tool."""
         res = self.loop.runtime.execute_action(
             AgentAction.create("search_web", {"query": query})
         )

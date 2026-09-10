@@ -1,6 +1,7 @@
 from typing import Any, Optional
 
 from ada.security.permissions import Policy
+from ada.security.policy_engine import AbstractPolicyEngine, PolicyEvaluationContext, PolicyVerdict
 from ada.tools.approvals import ApprovalManager
 from ada.tools.audit import AuditLog
 from ada.tools.registry import ToolRegistry
@@ -18,12 +19,18 @@ class ToolDispatcher:
         approvals: ApprovalManager,
         audit: AuditLog,
         checkpoint_manager: Optional[Any] = None,
+        policy_engine: Optional[AbstractPolicyEngine] = None,
+        active_mode: str = "CODE",
+        active_session_id: str = "",
     ) -> None:
         self.registry = registry
         self.policy = policy
         self.approvals = approvals
         self.audit = audit
         self.checkpoint_manager = checkpoint_manager
+        self.policy_engine = policy_engine
+        self.active_mode = active_mode
+        self.active_session_id = active_session_id
 
     def definitions(self) -> list[dict[str, object]]:
         return self.registry.definitions()
@@ -32,6 +39,27 @@ class ToolDispatcher:
         if name in self.BLOCKED_TOOLS:
             self.audit.record(name, arguments if isinstance(arguments, dict) else {}, f"denied: tool {name} blocked in Phase 6 MVP", False)
             raise PermissionError(f"Tool '{name}' is explicitly blocked in Phase 6 MVP")
+
+        # --- FASE 7: POLICY ENGINE EVALUATION (BEFORE MUTATION / CHECKPOINT / I/O) ---
+        if self.policy_engine:
+            eval_ctx = PolicyEvaluationContext(
+                session_id=self.active_session_id,
+                active_mode=self.active_mode,
+                workspace_root=self.policy.workspace_root,
+                action_name=name,
+                arguments=arguments if isinstance(arguments, dict) else {},
+            )
+            decision = self.policy_engine.evaluate(eval_ctx)
+
+            if decision.verdict == PolicyVerdict.DENY:
+                self.audit.record(name, arguments if isinstance(arguments, dict) else {}, f"denied by PolicyEngine: {decision.reason}", False)
+                raise PermissionError(f"Action '{name}' denied by PolicyEngine in mode '{self.active_mode}': {decision.reason}")
+
+            if decision.verdict == PolicyVerdict.ASK_APPROVAL:
+                approved_by_host = self.approvals.request(name, arguments if isinstance(arguments, dict) else {})
+                if not approved_by_host:
+                    self.audit.record(name, arguments if isinstance(arguments, dict) else {}, "denied: user approval rejected", False)
+                    raise PermissionError(f"User rejected approval for '{name}' in mode '{self.active_mode}'")
 
         try:
             tool = self.registry.get(name)
@@ -43,10 +71,12 @@ class ToolDispatcher:
         except ToolInputError as error:
             self.audit.record(name, arguments if isinstance(arguments, dict) else {}, f"invalid input: {error}", False)
             raise
+
         capability = getattr(tool, "capability", None)
         if capability and not self.policy.allows(capability):
             self.audit.record(name, arguments, "denied: capability", False)
             raise PermissionError(f"Capability denied: {capability}")
+
         requires_appr = getattr(tool, "requires_approval", None)
         needs_tool_approval = requires_appr(arguments) if requires_appr else False
         needs_policy_appr = self.policy.needs_approval(capability) if capability else False
@@ -55,7 +85,7 @@ class ToolDispatcher:
             self.audit.record(name, arguments, "denied: approval", False)
             raise PermissionError(f"Approval required for tool: {name}")
 
-        # Checkpoint execution boundary for workspace mutating operations
+        # Checkpoint execution boundary for workspace mutating operations (ONLY REACHED IF POLICYENGINE ALLOWS / ASK_APPROVAL RESOLVED)
         target_path_str = None
         if self.checkpoint_manager and name in self.MUTATING_TOOLS:
             target_path_str = arguments.get("path") or arguments.get("file_path") or arguments.get("target")

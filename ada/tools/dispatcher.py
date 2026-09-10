@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Optional
 
 from ada.security.permissions import Policy
 from ada.tools.approvals import ApprovalManager
@@ -8,16 +8,31 @@ from ada.tools.validation import ToolInputError, validate_input
 
 
 class ToolDispatcher:
-    def __init__(self, registry: ToolRegistry, policy: Policy, approvals: ApprovalManager, audit: AuditLog) -> None:
+    MUTATING_TOOLS = {"write_file", "apply_patch", "delete_file", "unlink", "create_file"}
+    BLOCKED_TOOLS = {"rename", "move", "rmdir", "chmod", "git_add", "git_commit", "git_checkout"}
+
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        policy: Policy,
+        approvals: ApprovalManager,
+        audit: AuditLog,
+        checkpoint_manager: Optional[Any] = None,
+    ) -> None:
         self.registry = registry
         self.policy = policy
         self.approvals = approvals
         self.audit = audit
+        self.checkpoint_manager = checkpoint_manager
 
     def definitions(self) -> list[dict[str, object]]:
         return self.registry.definitions()
 
     def dispatch(self, name: str, arguments: dict[str, Any]) -> Any:
+        if name in self.BLOCKED_TOOLS:
+            self.audit.record(name, arguments if isinstance(arguments, dict) else {}, f"denied: tool {name} blocked in Phase 6 MVP", False)
+            raise PermissionError(f"Tool '{name}' is explicitly blocked in Phase 6 MVP")
+
         try:
             tool = self.registry.get(name)
         except Exception as error:
@@ -39,6 +54,17 @@ class ToolDispatcher:
         if not approved:
             self.audit.record(name, arguments, "denied: approval", False)
             raise PermissionError(f"Approval required for tool: {name}")
+
+        # Checkpoint execution boundary for workspace mutating operations
+        target_path_str = None
+        if self.checkpoint_manager and name in self.MUTATING_TOOLS:
+            target_path_str = arguments.get("path") or arguments.get("file_path") or arguments.get("target")
+            if target_path_str:
+                snap_res = self.checkpoint_manager.prepare_mutation(path=str(target_path_str))
+                if not snap_res.success:
+                    self.audit.record(name, arguments, f"denied: checkpoint {snap_res.error}", False)
+                    raise PermissionError(f"Checkpoint prepare_mutation failed for path '{target_path_str}': {snap_res.error}")
+
         try:
             executor_fn = getattr(tool, "executor", None)
             if executor_fn and callable(executor_fn):
@@ -53,6 +79,12 @@ class ToolDispatcher:
             metadata = error.audit_metadata() if hasattr(error, "audit_metadata") else None
             self.audit.record(name, arguments, f"error: {error}", approved, metadata)
             raise
+
+        if self.checkpoint_manager and name in self.MUTATING_TOOLS and target_path_str:
+            from ada.checkpoint.models import FileOperation
+            op = FileOperation.DELETED if name in ("delete_file", "unlink") else FileOperation.MODIFIED
+            self.checkpoint_manager.record_post_mutation(path=str(target_path_str), operation=op)
+
         metadata = result.audit_metadata() if hasattr(result, "audit_metadata") else None
         self.audit.record(name, arguments, "success", approved, metadata)
         return result

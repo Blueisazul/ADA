@@ -214,13 +214,16 @@ class SQLitePersistenceStore:
                 for tr in cursor.fetchall():
                     t_id, title, t_desc, t_st, t_pri, deps_j, comp_id, t_cat, t_uat, t_meta_j = tr
                     task = project.add_task(title=title, description=t_desc or "", priority=t_pri, component_id=comp_id, task_id=t_id)
-                    task.set_status(TaskStatus.from_str(t_st))
-                    task.created_at = t_cat
-                    task.updated_at = t_uat
+                    task._status = TaskStatus.from_str(t_st)
+
+                    task._created_at = t_cat
+                    task._updated_at = t_uat
+
                     if deps_j:
-                        task.dependencies = json.loads(deps_j)
+                        task._dependencies = json.loads(deps_j)
                     if t_meta_j:
-                        task.metadata = json.loads(t_meta_j)
+                        task._metadata = json.loads(t_meta_j)
+
 
                 return project
             except Exception as ex:

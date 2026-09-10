@@ -30,6 +30,12 @@ class EventType(str, Enum):
     VERIFICATION_PASS = "verification_pass"
     VERIFICATION_FAIL = "verification_fail"
 
+    # Checkpoint & Rollback
+    CHECKPOINT_CREATED = "checkpoint_created"
+    ROLLBACK_STARTED = "rollback_started"
+    ROLLBACK_COMPLETED = "rollback_completed"
+    ROLLBACK_BLOCKED = "rollback_blocked"
+
     # State Change & Error
     STATE_CHANGE = "state_change"
     ERROR = "error"

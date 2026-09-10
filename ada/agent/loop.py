@@ -1,6 +1,7 @@
 from collections.abc import Callable
 import hashlib
 import json
+from pathlib import Path
 from typing import Any, Optional
 
 from ada.agent.compaction import compact_messages
@@ -81,11 +82,11 @@ class AgentLoop:
             return getattr(self._runtime, "dispatcher")
         return self._runtime
 
-    def run(self, user_message: str, state: Optional[AgentState] = None) -> str:
+    def run(self, user_message: str, state: Optional[AgentState] = None, project_context: str = "") -> str:
         state = state or AgentState()
         self._active_state = state
         if not state.messages:
-            state.messages.append({"role": "system", "content": build_system_prompt(self.workspace)})
+            state.messages.append({"role": "system", "content": build_system_prompt(Path(self.workspace), project_context=project_context)})
         state.messages.append({"role": "user", "content": user_message})
         state.tool_call_signatures.clear()
         turn_iterations = 0

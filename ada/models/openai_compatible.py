@@ -52,6 +52,10 @@ class OpenAICompatibleProvider:
             raw=response,
         )
 
+    def generate(self, prompt: str) -> str:
+        res = self.complete(messages=[{"role": "user", "content": prompt}], tools=[])
+        return res.text
+
     def check_connection(self) -> None:
         try:
             models = self.client.models.list()

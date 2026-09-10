@@ -4,10 +4,12 @@ Encapsulates routing decisions (direct AgentLoop vs PlanDrivenOrchestrator)
 away from HostController and presentation layers.
 """
 
+from pathlib import Path
 from typing import Any, Callable, Optional, Tuple
 from ada.agent.events import AgentEvent
 from ada.agent.loop import AgentLoop
 from ada.agent.state import AgentState
+from ada.context import ContextEngine, ContextQuery
 from ada.orchestrator import PlanDrivenOrchestrator, format_orchestrator_result
 from ada.planning.policy import should_plan
 
@@ -23,9 +25,11 @@ class ExecutionRouter:
         self,
         loop: AgentLoop,
         orchestrator: PlanDrivenOrchestrator,
+        context_engine: Optional[ContextEngine] = None,
     ) -> None:
         self.loop = loop
         self.orchestrator = orchestrator
+        self.context_engine = context_engine or ContextEngine()
 
     def route_and_execute(
         self,
@@ -39,6 +43,18 @@ class ExecutionRouter:
         """
         needs_planning = should_plan(prompt)
         mode_used = "planned_orchestration" if needs_planning else "direct_agent"
+
+        # Pre-condition context using ContextEngine
+        ws_path = Path(getattr(self.loop, "workspace", "") or ".").resolve()
+        active_files = state.get_active_files() if (state and hasattr(state, "get_active_files")) else []
+        query = ContextQuery(
+            query=prompt,
+            workspace_root=ws_path,
+            active_files=active_files,
+            max_tokens=2048 if needs_planning else 1024,
+            mode="orchestrated" if needs_planning else "direct",
+        )
+        compact_ctx = self.context_engine.build_context(query)
 
         event_stream = getattr(self.loop, "event_stream", None) or getattr(self.orchestrator, "event_stream", None)
         if event_stream:
@@ -54,7 +70,7 @@ class ExecutionRouter:
         if needs_planning:
             mode_used = "planned_orchestration"
             try:
-                result = self.orchestrator.run_planned_task(prompt, state=state)
+                result = self.orchestrator.run_planned_task(prompt, state=state, extra_context=compact_ctx.repo_map_text)
                 output_text = format_orchestrator_result(result) if hasattr(result, "success") else str(result)
                 success = getattr(result, "success", True)
                 status = "completed" if success else "verification_failed"
@@ -64,7 +80,7 @@ class ExecutionRouter:
         else:
             mode_used = "direct_agent"
             try:
-                output_text = self.loop.run(prompt, state=state)
+                output_text = self.loop.run(prompt, state=state, project_context=compact_ctx.repo_map_text)
                 term = getattr(state, "termination", None)
                 if term and getattr(term, "reason", "") == "cancelled":
                     return mode_used, output_text, False, "cancelled"

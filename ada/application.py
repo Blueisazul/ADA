@@ -39,6 +39,7 @@ def _build_base_components(
     root: Path | None = None,
     approval_callback=None,
     workspace_override: Path | None = None,
+    pending_approval_store: Any = None,
 ) -> tuple[ModelProvider, ToolDispatcher, Path, Any]:
     config = load_config(root)
     profile = ProviderConfigStore(config.provider_config_path).get(os.getenv("ADA_PROVIDER_PROFILE", ""))
@@ -80,10 +81,19 @@ def _build_base_components(
     registry.register(Tool("fetch_web", "Fetch HTTP/HTTPS content as untrusted external data.", FETCH_WEB, Capability.ACCESS_NETWORK, web_tool.fetch, lambda arguments: network_policy.requires_approval(arguments["url"])))
     registry.register(Tool("search_web", "Search configured sources and return untrusted URL results.", SEARCH_WEB, Capability.ACCESS_NETWORK, lambda query, max_results=config.search_max_results: normalize_search_results(query, search_provider, max_results, network_policy, max_duration_seconds=config.search_timeout, max_result_chars=config.search_max_result_chars)))
     policy_engine = PolicyEngine(policy)
+    if pending_approval_store is not None:
+        approval_mgr = ApprovalManager(store=pending_approval_store)
+    elif approval_callback is not None:
+        if hasattr(approval_callback, "request_approval"):
+            approval_mgr = ApprovalManager(store=approval_callback)
+        else:
+            approval_mgr = ApprovalManager(callback=approval_callback)
+    else:
+        approval_mgr = ApprovalManager()
     dispatcher = ToolDispatcher(
         registry,
         policy,
-        ApprovalManager(approval_callback),
+        approval_mgr,
         AuditLog(root_path(root, ".ada/audit.jsonl"), tuple(value for value in (api_key,) if value)),
         policy_engine=policy_engine,
     )
@@ -106,9 +116,15 @@ def build_orchestrated_application(
     root: Path | None = None,
     approval_callback=None,
     workspace_override: Path | None = None,
+    pending_approval_store: Any = None,
 ) -> tuple[PlanDrivenOrchestrator, AgentLoop, Path]:
     """Builds the complete production application stack with PlanDrivenOrchestrator."""
-    model, dispatcher, workspace, config = _build_base_components(root, approval_callback, workspace_override)
+    model, dispatcher, workspace, config = _build_base_components(
+        root,
+        approval_callback,
+        workspace_override,
+        pending_approval_store=pending_approval_store,
+    )
     loop = AgentLoop(model, dispatcher, str(workspace), config.max_iterations, config.max_errors)
     llm_adapter = ProviderLLMClientAdapter(model)
     planner = QwenPlanner(llm_client=llm_adapter, workspace=workspace)

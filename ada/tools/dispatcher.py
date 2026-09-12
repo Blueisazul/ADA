@@ -40,8 +40,12 @@ class ToolDispatcher:
             self.audit.record(name, arguments if isinstance(arguments, dict) else {}, f"denied: tool {name} blocked in Phase 6 MVP", False)
             raise PermissionError(f"Tool '{name}' is explicitly blocked in Phase 6 MVP")
 
+        approved = True
+
+
         # --- FASE 7: POLICY ENGINE EVALUATION (BEFORE MUTATION / CHECKPOINT / I/O) ---
         if self.policy_engine:
+
             eval_ctx = PolicyEvaluationContext(
                 session_id=self.active_session_id,
                 active_mode=self.active_mode,
@@ -56,7 +60,11 @@ class ToolDispatcher:
                 raise PermissionError(f"Action '{name}' denied by PolicyEngine in mode '{self.active_mode}': {decision.reason}")
 
             if decision.verdict == PolicyVerdict.ASK_APPROVAL:
-                approved_by_host = self.approvals.request(name, arguments if isinstance(arguments, dict) else {})
+                approved_by_host = self.approvals.request(
+                    name,
+                    arguments if isinstance(arguments, dict) else {},
+                    session_id=self.active_session_id,
+                )
                 if not approved_by_host:
                     self.audit.record(name, arguments if isinstance(arguments, dict) else {}, "denied: user approval rejected", False)
                     raise PermissionError(f"User rejected approval for '{name}' in mode '{self.active_mode}'")
@@ -77,13 +85,20 @@ class ToolDispatcher:
             self.audit.record(name, arguments, "denied: capability", False)
             raise PermissionError(f"Capability denied: {capability}")
 
-        requires_appr = getattr(tool, "requires_approval", None)
-        needs_tool_approval = requires_appr(arguments) if requires_appr else False
-        needs_policy_appr = self.policy.needs_approval(capability) if capability else False
-        approved = not (needs_policy_appr or needs_tool_approval) or self.approvals.request(name, arguments)
-        if not approved:
-            self.audit.record(name, arguments, "denied: approval", False)
-            raise PermissionError(f"Approval required for tool: {name}")
+        if not self.policy_engine:
+            requires_appr = getattr(tool, "requires_approval", None)
+            needs_tool_approval = requires_appr(arguments) if requires_appr else False
+            needs_policy_appr = self.policy.needs_approval(capability) if capability else False
+            approved = not (needs_policy_appr or needs_tool_approval) or self.approvals.request(
+                name,
+                arguments,
+                session_id=self.active_session_id,
+            )
+            if not approved:
+                self.audit.record(name, arguments, "denied: approval", False)
+                raise PermissionError(f"Approval required for tool: {name}")
+
+
 
         # Checkpoint execution boundary for workspace mutating operations (ONLY REACHED IF POLICYENGINE ALLOWS / ASK_APPROVAL RESOLVED)
         target_path_str = None

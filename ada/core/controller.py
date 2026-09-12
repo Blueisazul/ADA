@@ -49,15 +49,32 @@ class HostController:
     def __init__(
         self,
         workspace_path: Optional[Path] = None,
-        approval_callback: Optional[Callable[[str], bool]] = None,
+        approval_callback: Optional[Callable[..., bool]] = None,
         root_path: Optional[Path] = None,
         router: Optional[ExecutionRouter] = None,
         session_store: Optional[SQLiteSessionStore] = None,
         event_stream: Optional[EventStream] = None,
+        pending_approval_store: Optional[Any] = None,
+        approval_timeout: float = 120.0,
     ) -> None:
         self.root_path = (root_path or Path.cwd()).resolve()
         self.workspace_path = (workspace_path or self.root_path).resolve()
         self.event_stream = event_stream or EventStream()
+        self.pending_approval_store = pending_approval_store
+
+        if self.pending_approval_store is None and approval_callback is None:
+            from ada.tools.approvals import PendingApprovalStore
+            self.pending_approval_store = PendingApprovalStore(
+                event_stream=self.event_stream,
+                default_timeout=approval_timeout,
+            )
+
+        if self.pending_approval_store and getattr(self.pending_approval_store, "event_stream", None) is None:
+            self.pending_approval_store.event_stream = self.event_stream
+
+        eff_approval_callback = approval_callback
+        if eff_approval_callback is None and self.pending_approval_store is not None:
+            eff_approval_callback = self.pending_approval_store.request_approval
 
         if router is not None:
             self.router = router
@@ -70,8 +87,9 @@ class HostController:
         else:
             orchestrator, loop, ws = build_orchestrated_application(
                 root=self.root_path,
-                approval_callback=approval_callback,
+                approval_callback=eff_approval_callback,
                 workspace_override=self.workspace_path,
+                pending_approval_store=self.pending_approval_store,
             )
             self.orchestrator = orchestrator
             self.loop = loop
@@ -83,6 +101,7 @@ class HostController:
 
         self.session_store = session_store or SQLiteSessionStore(self.workspace / ".ada/sessions.sqlite3")
         self._active_sessions: Dict[str, Tuple[Session, AgentState]] = {}
+
 
     def subscribe(
         self,
@@ -275,6 +294,8 @@ class HostController:
                 self.event_stream.unsubscribe(sub_handle)
 
     def cancel_execution(self, session_id: str) -> bool:
+        if self.pending_approval_store:
+            self.pending_approval_store.expire_session(session_id)
         if session_id in self._active_sessions:
             _, state = self._active_sessions[session_id]
             state.cancelled = True
@@ -287,6 +308,25 @@ class HostController:
             )
             return True
         return False
+
+    def resolve_approval(
+        self,
+        request_id: str,
+        approved: bool,
+        session_id: Optional[str] = None,
+    ) -> bool:
+        """
+        Formally resolves a pending approval request in PendingApprovalStore.
+        Returns True if request existed and was PENDING; False otherwise.
+        """
+        if self.pending_approval_store:
+            return self.pending_approval_store.resolve_approval(
+                request_id,
+                approved,
+                session_id=session_id,
+            )
+        return False
+
 
     def close_session(self, session_id: str) -> None:
         if session_id in self._active_sessions:

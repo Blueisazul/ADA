@@ -7,3 +7,4 @@ export * from './protocol';
 export * from './lineDecoder';
 export * from './pythonResolver';
 export * from './client';
+export * from './sessionController';

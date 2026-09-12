@@ -1,0 +1,54 @@
+{
+  "name": "ada-vscode",
+  "displayName": "ADA Assistant",
+  "description": "Visual Studio Code Host Adapter for ADA Autonomous Agent",
+  "version": "0.4.0",
+  "publisher": "blueisazul",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "Programming Languages",
+    "Other"
+  ],
+  "activationEvents": [],
+  "main": "./out/src/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "ada.start",
+        "title": "ADA: Start"
+      },
+      {
+        "command": "ada.stop",
+        "title": "ADA: Stop"
+      },
+      {
+        "command": "ada.sendMessage",
+        "title": "ADA: Send Message"
+      },
+      {
+        "command": "ada.cancel",
+        "title": "ADA: Cancel"
+      },
+      {
+        "command": "ada.restart",
+        "title": "ADA: Restart"
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && mocha out/test/**/*.test.js"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.6",
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "mocha": "^10.3.0",
+    "typescript": "^5.3.3"
+  }
+}

@@ -17,3 +17,8 @@ backups/
 *.egg-info/
 dist/
 build/
+
+# Node / VS Code extension build artifacts
+node_modules/
+out/
+*.vsix

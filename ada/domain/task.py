@@ -25,6 +25,8 @@ class TaskStatus(str, Enum):
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
+    WAITING_FOR_APPROVAL = "WAITING_FOR_APPROVAL"
+    SKIPPED = "SKIPPED"
 
     @classmethod
     def from_str(cls, value: Union[str, TaskStatus]) -> TaskStatus:
@@ -41,6 +43,7 @@ class TaskStatus(str, Enum):
 
 
 # Allowed state transitions: Source -> Allowed Target States
+# Preserved strictly in 8.5-A: transition behavior changes are deferred to subsequent execution phases.
 _VALID_TRANSITIONS: Dict[TaskStatus, Set[TaskStatus]] = {
     TaskStatus.PENDING: {TaskStatus.READY, TaskStatus.RUNNING, TaskStatus.CANCELLED, TaskStatus.BLOCKED},
     TaskStatus.READY: {TaskStatus.RUNNING, TaskStatus.CANCELLED, TaskStatus.FAILED, TaskStatus.BLOCKED},
@@ -49,6 +52,8 @@ _VALID_TRANSITIONS: Dict[TaskStatus, Set[TaskStatus]] = {
     TaskStatus.FAILED: {TaskStatus.READY, TaskStatus.RUNNING, TaskStatus.PENDING, TaskStatus.CANCELLED},
     TaskStatus.COMPLETED: set(),
     TaskStatus.CANCELLED: set(),
+    TaskStatus.WAITING_FOR_APPROVAL: set(),
+    TaskStatus.SKIPPED: set(),
 }
 
 
@@ -438,11 +443,20 @@ class Task:
     @classmethod
     def from_plan_step(cls, step: "PlanStep", project_id: str = "default_project") -> Task:
         """Adapter method creating a domain Task from a PlanStep DTO."""
+        raw_status = step.status if isinstance(step.status, str) else step.status.value
+        # Defensive compatibility mapping: PlanStepState.VERIFYING represents active verification
+        # in orchestrator execution. As TaskStatus does not define a separate VERIFYING state,
+        # it maps defensively to TaskStatus.RUNNING for domain compatibility (NOT conceptual equivalence).
+        if raw_status == "VERIFYING":
+            task_status = TaskStatus.RUNNING
+        else:
+            task_status = TaskStatus.from_str(raw_status)
+
         return cls(
             task_id=step.id,
             project_id=project_id,
             title=step.objective,
-            status=TaskStatus.from_str(step.status if isinstance(step.status, str) else step.status.value),
+            status=task_status,
             dependencies=list(step.dependencies),
             allowed_tools=list(step.allowed_tools),
             affected_paths=list(step.affected_paths),

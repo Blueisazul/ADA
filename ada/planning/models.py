@@ -31,6 +31,7 @@ class PlanState(str, Enum):
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
     BLOCKED = "BLOCKED"
+    WAITING_FOR_APPROVAL = "WAITING_FOR_APPROVAL"
 
 
 class PlanStepState(str, Enum):
@@ -43,6 +44,8 @@ class PlanStepState(str, Enum):
     BLOCKED = "BLOCKED"
     CANCELLED = "CANCELLED"
     SKIPPED = "SKIPPED"
+    WAITING_FOR_APPROVAL = "WAITING_FOR_APPROVAL"
+    VERIFYING = "VERIFYING"
 
 
 @dataclass

@@ -60,13 +60,14 @@ export class ConversationFormatter {
             }
 
             case 'tool_call': {
-                const toolName = payload.tool_name || 'unknown_tool';
+                const toolName = payload.tool_name || payload.message || payload.name || 'unknown_tool';
                 const argsStr = formatArguments(payload.arguments);
                 return `  🔧 [Tool] ${toolName}(${argsStr})`;
             }
 
             case 'tool_result': {
-                const rawOutput = typeof payload.output === 'string' ? payload.output : JSON.stringify(payload.output || '');
+                const resultVal = payload.result !== undefined ? payload.result : (payload.output !== undefined ? payload.output : '');
+                const rawOutput = typeof resultVal === 'string' ? resultVal : JSON.stringify(resultVal);
                 const cleanOutput = truncateText(rawOutput.trim(), 300);
                 return `  ✓ [Result] ${cleanOutput}`;
             }

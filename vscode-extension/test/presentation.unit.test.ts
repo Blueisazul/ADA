@@ -289,19 +289,48 @@ describe('Phase 8.4.5 — Presentation & Native VS Code UI Unit Tests', () => {
             );
             assert.strictEqual(stepDone, '  ✓ [Step 1 Complete]');
 
-            // tool_call
-            const toolCall = ConversationFormatter.formatEvent(
+            // tool_call — real ADA Core contract with message
+            const toolCallListFiles = ConversationFormatter.formatEvent(
+                createNotification('tool_call', { message: 'list_files', arguments: { path: '.' } })
+            );
+            assert.strictEqual(toolCallListFiles, '  🔧 [Tool] list_files(path=".")');
+
+            const toolCallReadFiles = ConversationFormatter.formatEvent(
+                createNotification('tool_call', { message: 'read_files', arguments: { paths: ['calculator.py'] } })
+            );
+            assert.strictEqual(toolCallReadFiles, '  🔧 [Tool] read_files(paths=["calculator.py"])');
+
+            // tool_call — fallback to unknown_tool when no identifier exists
+            const toolCallUnknown = ConversationFormatter.formatEvent(
+                createNotification('tool_call', { arguments: { foo: 'bar' } })
+            );
+            assert.strictEqual(toolCallUnknown, '  🔧 [Tool] unknown_tool(foo="bar")');
+
+            // tool_call — backwards compatibility with tool_name
+            const toolCallCompat = ConversationFormatter.formatEvent(
                 createNotification('tool_call', { tool_name: 'read_file', arguments: { path: 'a.txt' } })
             );
-            assert.strictEqual(toolCall, '  🔧 [Tool] read_file(path="a.txt")');
+            assert.strictEqual(toolCallCompat, '  🔧 [Tool] read_file(path="a.txt")');
 
-            // tool_result (truncated to 300 chars)
-            const longResult = 'x'.repeat(400);
-            const toolRes = ConversationFormatter.formatEvent(
-                createNotification('tool_result', { output: longResult })
+            // tool_result — real ADA Core contract with result
+            const toolResResult = ConversationFormatter.formatEvent(
+                createNotification('tool_result', { message: 'list_files', result: 'calculator.py\nREADME.md' })
             );
-            assert.ok(toolRes?.includes('✓ [Result]'));
-            assert.ok(toolRes?.includes('... [100 chars truncated]'));
+            assert.strictEqual(toolResResult, '  ✓ [Result] calculator.py\nREADME.md');
+
+            // tool_result (truncated to 300 chars) using result
+            const longResult = 'x'.repeat(400);
+            const toolResTruncated = ConversationFormatter.formatEvent(
+                createNotification('tool_result', { result: longResult })
+            );
+            assert.ok(toolResTruncated?.includes('✓ [Result]'));
+            assert.ok(toolResTruncated?.includes('... [100 chars truncated]'));
+
+            // tool_result — backwards compatibility with output
+            const toolResCompat = ConversationFormatter.formatEvent(
+                createNotification('tool_result', { output: 'legacy output' })
+            );
+            assert.strictEqual(toolResCompat, '  ✓ [Result] legacy output');
 
             // tool_error
             const toolErr = ConversationFormatter.formatEvent(

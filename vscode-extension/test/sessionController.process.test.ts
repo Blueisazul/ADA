@@ -15,7 +15,6 @@ describe('AdaSessionController Real Process Integration Tests (ada.server)', fun
 
     before(() => {
         repoRoot = path.resolve(__dirname, '../../..');
-        process.env.PYTHONPATH = repoRoot;
         process.env.ADA_PROVIDER = 'test-mock';
         process.env.ADA_TEST_MOCK_TOOL = 'apply_patch';
         process.env.ADA_TEST_MOCK_FILE = 'sample.txt';
@@ -26,6 +25,7 @@ describe('AdaSessionController Real Process Integration Tests (ada.server)', fun
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ada-ctrl-e2e-'));
         controller = new AdaSessionController({
             workspaceRoot: tmpDir,
+            serverRoot: repoRoot,
             pythonPath: process.env.PYTHON_PATH || 'C:\\Python313\\python.exe',
             requestTimeoutMs: 15000,
             shutdownTimeoutMs: 3000,

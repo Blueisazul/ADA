@@ -2,18 +2,20 @@ import './mockSetup';
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { activate, deactivate, COMMANDS } from '../src/extension';
-import { registeredCommands, informationMessages, createdOutputChannel, resetMocks } from './mockVscode';
+import { activate, deactivate, COMMANDS, createSessionController } from '../src/extension';
+import { registeredCommands, informationMessages, createdOutputChannel, resetMocks, setMockConfiguration } from './mockVscode';
 
 describe('ADA VS Code Extension Scaffold Tests', () => {
     let mockContext: {
         subscriptions: any[];
+        extensionPath?: string;
     };
 
     beforeEach(() => {
         resetMocks();
         mockContext = {
             subscriptions: [],
+            extensionPath: path.resolve(__dirname, '../..'),
         };
     });
 
@@ -179,5 +181,38 @@ describe('ADA VS Code Extension Scaffold Tests', () => {
 
         // 5. Verify activationEvents is empty array for on-demand activation
         assert.deepStrictEqual(pkg.activationEvents, [], 'activationEvents must be empty array for on-demand activation');
+
+        // 6. Verify contributes.configuration declares ada.serverRoot and ada.pythonPath
+        assert.ok(pkg.contributes.configuration, 'Must declare contributes.configuration');
+        const props = pkg.contributes.configuration.properties;
+        assert.ok(props['ada.serverRoot'], 'Must declare ada.serverRoot setting');
+        assert.ok(props['ada.pythonPath'], 'Must declare ada.pythonPath setting');
+        assert.strictEqual(props['ada.serverRoot'].default, '');
+        assert.strictEqual(props['ada.pythonPath'].default, '');
+    });
+
+    it('should read and resolve serverRoot and pythonPath from VS Code configuration', () => {
+        const channel = createdOutputChannel || ({ appendLine: () => {} } as any);
+        const repoRoot = path.resolve(__dirname, '../../..');
+
+        setMockConfiguration('ada', {
+            serverRoot: repoRoot,
+            pythonPath: 'C:\\custom\\python.exe',
+        });
+
+        const controller = createSessionController('/workspace/test', '/dummy/ext', channel);
+        assert.strictEqual((controller as any).options.serverRoot, repoRoot);
+        assert.strictEqual((controller as any).options.pythonPath, 'C:\\custom\\python.exe');
+    });
+
+    it('should auto-detect development serverRoot from extensionPath when configuration is empty', () => {
+        const channel = createdOutputChannel || ({ appendLine: () => {} } as any);
+        const extPath = path.resolve(__dirname, '../..'); // Points to vscode-extension
+        const expectedRepo = path.resolve(__dirname, '../../..'); // Points to repo root containing ada/
+
+        setMockConfiguration('ada', {});
+
+        const controller = createSessionController('/workspace/test', extPath, channel);
+        assert.strictEqual((controller as any).options.serverRoot, expectedRepo);
     });
 });

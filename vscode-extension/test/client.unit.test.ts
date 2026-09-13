@@ -1,5 +1,6 @@
 import './mockSetup';
 import * as assert from 'assert';
+import * as path from 'path';
 import { EventEmitter } from 'events';
 import { PassThrough } from 'stream';
 import { BoundedLineDecoder } from '../src/lineDecoder';
@@ -416,6 +417,152 @@ describe('AdaClient Unit Tests & Transport Framing', () => {
             // Double dispose should be safe no-op
             await client.dispose();
             assert.strictEqual(client.state, 'DISPOSED');
+        });
+    });
+
+    describe('AdaClient Environment Construction & Spawn Options', () => {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        let spawnedCalls: { command: string; args: string[]; options: any }[] = [];
+
+        beforeEach(() => {
+            spawnedCalls = [];
+            cp.spawn = (command: string, args: string[], options: any) => {
+                spawnedCalls.push({ command, args, options });
+                const proc = new EventEmitter() as any;
+                proc.stdout = new PassThrough();
+                proc.stderr = new PassThrough();
+                proc.stdin = new PassThrough();
+                proc.exitCode = null;
+                proc.signalCode = null;
+                proc.kill = () => {};
+                return proc;
+            };
+        });
+
+        afterEach(() => {
+            cp.spawn = originalSpawn;
+        });
+
+        it('1. should prepend serverRoot to existing PYTHONPATH using path.delimiter', async () => {
+            const originalPythonPath = process.env.PYTHONPATH;
+            process.env.PYTHONPATH = 'C:\\existing\\path1;C:\\existing\\path2';
+
+            try {
+                const clientWithServerRoot = new AdaClient({
+                    workspaceRoot: 'C:\\workspace',
+                    serverRoot: 'C:\\ada_repo',
+                });
+
+                await (clientWithServerRoot as any).trySpawnCandidate({ executable: 'python', prefixArgs: [] });
+
+                assert.strictEqual(spawnedCalls.length, 1);
+                const opts = spawnedCalls[0].options;
+                assert.strictEqual(opts.cwd, 'C:\\workspace');
+                assert.strictEqual(opts.shell, false);
+                assert.strictEqual(
+                    opts.env.PYTHONPATH,
+                    `C:\\ada_repo${path.delimiter}C:\\existing\\path1;C:\\existing\\path2`
+                );
+                // process.env must NOT be mutated
+                assert.strictEqual(process.env.PYTHONPATH, 'C:\\existing\\path1;C:\\existing\\path2');
+            } finally {
+                if (originalPythonPath === undefined) {
+                    delete process.env.PYTHONPATH;
+                } else {
+                    process.env.PYTHONPATH = originalPythonPath;
+                }
+            }
+        });
+
+        it('2. should set PYTHONPATH to serverRoot when no existing PYTHONPATH is present', async () => {
+            const originalPythonPath = process.env.PYTHONPATH;
+            const originalLower = (process.env as any).pythonpath;
+            delete process.env.PYTHONPATH;
+            delete (process.env as any).pythonpath;
+
+            try {
+                const clientWithServerRoot = new AdaClient({
+                    workspaceRoot: 'C:\\workspace',
+                    serverRoot: 'C:\\ada_repo',
+                });
+
+                await (clientWithServerRoot as any).trySpawnCandidate({ executable: 'python', prefixArgs: [] });
+
+                assert.strictEqual(spawnedCalls.length, 1);
+                const opts = spawnedCalls[0].options;
+                assert.strictEqual(opts.cwd, 'C:\\workspace');
+                assert.strictEqual(opts.shell, false);
+                assert.strictEqual(opts.env.PYTHONPATH, 'C:\\ada_repo');
+                // process.env must NOT have PYTHONPATH added
+                assert.strictEqual(process.env.PYTHONPATH, undefined);
+            } finally {
+                if (originalPythonPath !== undefined) {
+                    process.env.PYTHONPATH = originalPythonPath;
+                }
+                if (originalLower !== undefined) {
+                    (process.env as any).pythonpath = originalLower;
+                }
+            }
+        });
+
+        it('3. should not inject or modify PYTHONPATH when serverRoot is undefined', async () => {
+            const originalPythonPath = process.env.PYTHONPATH;
+            delete process.env.PYTHONPATH;
+            delete (process.env as any).pythonpath;
+
+            try {
+                const clientNoServerRoot = new AdaClient({
+                    workspaceRoot: 'C:\\workspace',
+                });
+
+                await (clientNoServerRoot as any).trySpawnCandidate({ executable: 'python', prefixArgs: [] });
+
+                assert.strictEqual(spawnedCalls.length, 1);
+                const opts = spawnedCalls[0].options;
+                assert.strictEqual(opts.cwd, 'C:\\workspace');
+                assert.strictEqual(opts.shell, false);
+                assert.strictEqual(opts.env.PYTHONPATH, undefined);
+                assert.strictEqual(process.env.PYTHONPATH, undefined);
+            } finally {
+                if (originalPythonPath !== undefined) {
+                    process.env.PYTHONPATH = originalPythonPath;
+                }
+            }
+        });
+
+        it('4. should handle lowercase pythonpath in process.env without creating duplicate keys', async () => {
+            const originalPythonPath = process.env.PYTHONPATH;
+            const originalLower = (process.env as any).pythonpath;
+            delete process.env.PYTHONPATH;
+            (process.env as any).pythonpath = 'C:\\lower\\path';
+
+            try {
+                const clientWithServerRoot = new AdaClient({
+                    workspaceRoot: 'C:\\workspace',
+                    serverRoot: 'C:\\ada_repo',
+                });
+
+                await (clientWithServerRoot as any).trySpawnCandidate({ executable: 'python', prefixArgs: [] });
+
+                assert.strictEqual(spawnedCalls.length, 1);
+                const opts = spawnedCalls[0].options;
+                assert.strictEqual(
+                    opts.env.PYTHONPATH,
+                    `C:\\ada_repo${path.delimiter}C:\\lower\\path`
+                );
+                assert.strictEqual((opts.env as any).pythonpath, undefined);
+            } finally {
+                if (originalPythonPath !== undefined) {
+                    process.env.PYTHONPATH = originalPythonPath;
+                }
+                if (originalLower !== undefined) {
+                    (process.env as any).pythonpath = originalLower;
+                } else {
+                    delete (process.env as any).pythonpath;
+                }
+            }
         });
     });
 });

@@ -54,6 +54,7 @@ export interface ApprovalResolvedEvent {
 export interface AdaSessionControllerOptions {
     readonly workspaceRoot: string;
     readonly client?: IAdaClient;
+    readonly serverRoot?: string;
     readonly pythonPath?: string;
     readonly defaultMode?: 'ASK' | 'ARCHITECT' | 'CODE';
     readonly requestTimeoutMs?: number;
@@ -143,6 +144,7 @@ export class AdaSessionController implements IAdaSessionController {
         } else {
             this.client = new AdaClient({
                 workspaceRoot: this._workspaceRoot,
+                serverRoot: options.serverRoot,
                 pythonPath: options.pythonPath,
                 requestTimeoutMs: options.requestTimeoutMs,
                 shutdownTimeoutMs: options.shutdownTimeoutMs,

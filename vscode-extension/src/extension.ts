@@ -3,6 +3,7 @@ import { AdaSessionController } from './sessionController';
 import { StatusBarManager } from './ui/statusBar';
 import { ConversationFormatter } from './ui/conversationFormatter';
 import { ApprovalDialogManager } from './ui/approvalDialog';
+import { resolveServerRoot } from './pythonResolver';
 
 let outputChannel: vscode.OutputChannel | undefined;
 let activeController: AdaSessionController | undefined;
@@ -35,6 +36,24 @@ export function setSessionController(controller: AdaSessionController | undefine
 
 export function getStatusBarManager(): StatusBarManager | undefined {
     return statusBarManager;
+}
+
+export function createSessionController(
+    rootPath: string,
+    extensionPath: string,
+    channel: vscode.OutputChannel
+): AdaSessionController {
+    const config = vscode.workspace.getConfiguration('ada');
+    const configuredServerRoot = config.get<string>('serverRoot')?.trim();
+    const configuredPythonPath = config.get<string>('pythonPath')?.trim();
+    const serverRoot = resolveServerRoot(configuredServerRoot, extensionPath, rootPath);
+
+    return new AdaSessionController({
+        workspaceRoot: rootPath,
+        serverRoot,
+        pythonPath: configuredPythonPath || undefined,
+        logger: (msg) => channel.appendLine(`[ADA Client] ${msg}`),
+    });
 }
 
 export function wireSessionController(
@@ -101,10 +120,7 @@ export function activate(context: vscode.ExtensionContext): void {
         channel.show(true);
         const rootPath = folders[0].uri.fsPath;
         if (!activeController || activeController.state === 'DISPOSED') {
-            activeController = new AdaSessionController({
-                workspaceRoot: rootPath,
-                logger: (msg) => channel.appendLine(`[ADA Client] ${msg}`),
-            });
+            activeController = createSessionController(rootPath, context.extensionPath, channel);
             wireSessionController(activeController, channel, statusBarManager);
         }
 
@@ -223,10 +239,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 vscode.window.showErrorMessage('ADA requires an open workspace folder.');
                 return;
             }
-            activeController = new AdaSessionController({
-                workspaceRoot: folders[0].uri.fsPath,
-                logger: (msg) => channel.appendLine(`[ADA Client] ${msg}`),
-            });
+            activeController = createSessionController(folders[0].uri.fsPath, context.extensionPath, channel);
             wireSessionController(activeController, channel, statusBarManager);
             try {
                 await activeController.start();

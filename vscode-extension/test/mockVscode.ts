@@ -58,6 +58,12 @@ export let mockWorkspaceFolders: any[] | undefined = [
     { uri: { fsPath: '/test/workspace' } }
 ];
 
+export let mockConfiguration: Record<string, Record<string, any>> = {};
+
+export function setMockConfiguration(section: string, settings: Record<string, any>): void {
+    mockConfiguration[section] = settings;
+}
+
 export const mockVscode = {
     commands: {
         registerCommand(command: string, callback: (...args: any[]) => any): MockDisposable {
@@ -154,6 +160,20 @@ export const mockVscode = {
                     }
                 }
             };
+        },
+        getConfiguration(section?: string) {
+            const sectionSettings = (section && mockConfiguration[section]) || {};
+            return {
+                get: <T>(key: string, defaultValue?: T): T | undefined => {
+                    if (key in sectionSettings) {
+                        return sectionSettings[key];
+                    }
+                    return defaultValue;
+                },
+                has: (key: string): boolean => {
+                    return key in sectionSettings;
+                },
+            };
         }
     }
 };
@@ -170,6 +190,7 @@ export function resetMocks(): void {
     mockWarningMessageResult = null;
     mockErrorMessageResult = null;
     mockInputBoxResult = null;
+    mockConfiguration = {};
     workspaceFolderChangeListeners.length = 0;
     mockWorkspaceFolders = [
         { uri: { fsPath: '/test/workspace' } }

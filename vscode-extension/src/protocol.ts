@@ -14,6 +14,7 @@ export interface PythonCommand {
 
 export interface AdaClientOptions {
     workspaceRoot: string;
+    serverRoot?: string;
     pythonPath?: string;
     serverArgs?: string[];
     requestTimeoutMs?: number;

@@ -78,3 +78,33 @@ export function getPythonCommandCandidates(workspaceRoot: string, configuredPyth
 
     return candidates;
 }
+
+export function resolveServerRoot(
+    configuredRoot?: string,
+    extensionPath?: string,
+    workspaceRoot?: string
+): string | undefined {
+    if (configuredRoot && configuredRoot.trim()) {
+        const trimmed = configuredRoot.trim();
+        const resolved = path.isAbsolute(trimmed)
+            ? trimmed
+            : workspaceRoot
+                ? path.resolve(workspaceRoot, trimmed)
+                : path.resolve(trimmed);
+
+        const marker = path.join(resolved, 'ada', '__init__.py');
+        if (fs.existsSync(marker)) {
+            return resolved;
+        }
+    }
+
+    if (extensionPath && extensionPath.trim()) {
+        const fallback = path.resolve(extensionPath.trim(), '..');
+        const marker = path.join(fallback, 'ada', '__init__.py');
+        if (fs.existsSync(marker)) {
+            return fallback;
+        }
+    }
+
+    return undefined;
+}

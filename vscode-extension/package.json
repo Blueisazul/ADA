@@ -40,7 +40,22 @@
         "command": "ada.setMode",
         "title": "ADA: Set Mode"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "ADA",
+      "properties": {
+        "ada.serverRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the directory containing the 'ada' Python package. If not configured, ADA attempts auto-detection from the extension development path."
+        },
+        "ada.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the Python executable used to launch the ADA server. If not configured, ADA searches workspace virtual environments and system PATH."
+        }
+      }
+    }
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",

@@ -5,6 +5,7 @@
  */
 
 import * as child_process from 'child_process';
+import * as path from 'path';
 import {
     AdaRpcError,
     AdaTransportError,
@@ -221,16 +222,38 @@ export class AdaClient implements IAdaClient {
             let child: child_process.ChildProcess;
 
             try {
+                const spawnEnv: NodeJS.ProcessEnv = {
+                    ...process.env,
+                    PYTHONUNBUFFERED: '1',
+                    PYTHONIOENCODING: 'utf-8',
+                };
+
+                if (this.options.serverRoot) {
+                    let existingPythonPath: string | undefined;
+                    for (const key of Object.keys(process.env)) {
+                        if (key.toLowerCase() === 'pythonpath' && process.env[key]) {
+                            existingPythonPath = process.env[key];
+                            break;
+                        }
+                    }
+
+                    for (const key of Object.keys(spawnEnv)) {
+                        if (key.toLowerCase() === 'pythonpath') {
+                            delete spawnEnv[key];
+                        }
+                    }
+
+                    spawnEnv.PYTHONPATH = existingPythonPath
+                        ? `${this.options.serverRoot}${path.delimiter}${existingPythonPath}`
+                        : this.options.serverRoot;
+                }
+
                 child = child_process.spawn(cmd.executable, fullArgs, {
                     cwd: this.options.workspaceRoot,
                     shell: false,
                     windowsHide: true,
                     stdio: ['pipe', 'pipe', 'pipe'],
-                    env: {
-                        ...process.env,
-                        PYTHONUNBUFFERED: '1',
-                        PYTHONIOENCODING: 'utf-8',
-                    },
+                    env: spawnEnv,
                 });
             } catch (err) {
                 reject(err);

@@ -21,6 +21,7 @@ from ada.planning.models import (
     PlanRevision,
     PlanValidationError,
 )
+from ada.planning.policy import ExecutionIntent
 
 
 SYSTEM_PLANNING_PROMPT = """You are the Lead Planning Agent for ADA 0.3.
@@ -75,9 +76,14 @@ class QwenPlanner:
         self.workspace = Path(workspace).resolve()
         self.context_builder = context_builder or ContextBuilder(self.workspace)
 
-    def plan(self, objective: str, extra_context: str = "") -> StructuredPlan:
+    def plan(
+        self,
+        objective: str,
+        extra_context: str = "",
+        execution_intent: Optional[ExecutionIntent] = None,
+    ) -> StructuredPlan:
         """
-        Generates an initial StructuredPlan for the given objective.
+        Generates an initial StructuredPlan for the given objective under execution_intent constraints.
         """
         if not objective or not objective.strip():
             raise PlanValidationError("Objective must be a non-empty string.")
@@ -101,8 +107,23 @@ class QwenPlanner:
         else:
             bounded_ctx = ""
 
+        gov_block = ""
+        if execution_intent:
+            if execution_intent.read_only or not execution_intent.mutation_allowed:
+                gov_block = (
+                    "\n\nGOVERNANCE RESTRICTION (MANDATORY):\n"
+                    "- Execution intent is strictly READ-ONLY (ANALYSIS / PROPOSE ONLY).\n"
+                    "- You MUST NOT propose steps with mutating tools ('apply_patch', 'write_file', 'create_file', 'delete_file', 'unlink').\n"
+                    "- Only inspection tools ('read_files', 'list_files', 'search') are permitted."
+                )
+            elif execution_intent.approval_required:
+                gov_block = (
+                    "\n\nGOVERNANCE RESTRICTION (MANDATORY):\n"
+                    "- Execution intent is MUTATION_GATED: mutations require user approval before execution."
+                )
+
         prompt = (
-            f"{SYSTEM_PLANNING_PROMPT}\n\n"
+            f"{SYSTEM_PLANNING_PROMPT}{gov_block}\n\n"
             f"OBJECTIVE: {clean_obj}\n\n"
             f"PROJECT CONTEXT:\n{bounded_ctx}\n\n"
             "Produce the JSON plan now:"
@@ -117,19 +138,37 @@ class QwenPlanner:
 
         if not steps:
             # Construct a safe default single step if LLM failed to produce steps
+            default_tools = ["list_files", "read_files", "search"]
+            if execution_intent and not execution_intent.read_only and execution_intent.mutation_allowed:
+                default_tools.append("run_tests")
             steps = [
                 PlanStep(
                     id="step_1",
-                    objective=f"Analyze and implement: {clean_obj}",
+                    objective=f"Analyze: {clean_obj}",
                     dependencies=[],
-                    allowed_tools=["list_files", "read_files", "search", "run_tests"],
+                    allowed_tools=default_tools,
                     affected_paths=[],
                     verification_criteria=["Independent verification passes"],
                 )
             ]
 
+        # Defensive enforcement: LLM can propose, but CANNOT relax ExecutionIntent restrictions
+        if execution_intent and (execution_intent.read_only or not execution_intent.mutation_allowed):
+            mutating_tool_names = {"apply_patch", "write_file", "create_file", "delete_file", "unlink"}
+            for step in steps:
+                step.allowed_tools = [t for t in step.allowed_tools if t not in mutating_tool_names]
+                if not step.allowed_tools:
+                    step.allowed_tools = ["read_files", "search"]
+
         goal = plan_dict.get("goal") or clean_obj
-        return StructuredPlan.create(goal=goal, steps=steps)
+        plan_meta = dict(plan_dict.get("metadata", {}))
+        if execution_intent:
+            plan_meta["execution_intent"] = execution_intent.to_dict()
+
+        structured_plan = StructuredPlan.create(goal=goal, steps=steps, metadata=plan_meta)
+        if execution_intent:
+            structured_plan.execution_intent = execution_intent
+        return structured_plan
 
     def replan(
         self,

@@ -149,6 +149,7 @@ class PlanDrivenOrchestrator:
         verification_specs: Optional[Dict[str, VerificationSpec]] = None,
         state: Optional[AgentState] = None,
         extra_context: str = "",
+        execution_intent: Optional[Any] = None,
     ) -> OrchestratorResult:
         """
         Executes a planned task using PLAN -> EXECUTE -> VERIFY -> REPLAN.
@@ -157,11 +158,37 @@ class PlanDrivenOrchestrator:
             from ada.planning.policy import extract_conversation_context
             extra_context = extract_conversation_context(state)
 
+        if execution_intent is None:
+            from ada.planning.policy import extract_execution_intent
+            active_mode = getattr(state, "active_mode", "CODE") if state else "CODE"
+            execution_intent = extract_execution_intent(objective, active_mode=active_mode)
+
         if state and (not state.messages or state.messages[-1].get("content") != objective):
             state.messages.append({"role": "user", "content": objective})
 
-        # Phase 1: Plan generation
-        initial_plan = self.planner.plan(objective, extra_context=extra_context)
+        # Phase 1: Plan generation under execution_intent constraints
+        import inspect
+        try:
+            plan_params = inspect.signature(self.planner.plan).parameters
+            if "execution_intent" in plan_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in plan_params.values()):
+                initial_plan = self.planner.plan(objective, extra_context=extra_context, execution_intent=execution_intent)
+            else:
+                initial_plan = self.planner.plan(objective, extra_context=extra_context)
+        except (TypeError, ValueError):
+            initial_plan = self.planner.plan(objective, extra_context=extra_context)
+
+        # Defensive enforcement: LLM / Dummy planners cannot relax ExecutionIntent restrictions
+        if execution_intent and (execution_intent.read_only or not execution_intent.mutation_allowed):
+            mutating_tools = {"apply_patch", "write_file", "create_file", "delete_file", "unlink"}
+            for step in initial_plan.steps:
+                step.allowed_tools = [t for t in step.allowed_tools if t not in mutating_tools]
+                if not step.allowed_tools:
+                    step.allowed_tools = ["read_files", "search"]
+
+        if execution_intent:
+            initial_plan.execution_intent = execution_intent
+            initial_plan.metadata["execution_intent"] = execution_intent.to_dict()
+
         self.validator.validate(initial_plan)
         current_plan = initial_plan
         current_plan.state = PlanState.RUNNING

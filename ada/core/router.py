@@ -41,6 +41,10 @@ class ExecutionRouter:
         Routes prompt to AgentLoop or PlanDrivenOrchestrator based on core policy.
         Returns: (mode_used, output_text, success, status_string)
         """
+        active_mode = getattr(state, "active_mode", "CODE") if state else "CODE"
+        from ada.planning.policy import extract_execution_intent
+        execution_intent = extract_execution_intent(prompt, active_mode=active_mode)
+
         needs_planning = should_plan(prompt)
         mode_used = "planned_orchestration" if needs_planning else "direct_agent"
 
@@ -63,14 +67,19 @@ class ExecutionRouter:
                 Event.create(
                     session_id=state.session_id if state else "",
                     event_type=EventType.ROUTING_DECISION,
-                    payload={"mode": mode_used, "planned": needs_planning},
+                    payload={"mode": mode_used, "planned": needs_planning, "intent": execution_intent.to_dict()},
                 )
             )
 
         if needs_planning:
             mode_used = "planned_orchestration"
             try:
-                result = self.orchestrator.run_planned_task(prompt, state=state, extra_context=compact_ctx.repo_map_text)
+                result = self.orchestrator.run_planned_task(
+                    prompt,
+                    state=state,
+                    extra_context=compact_ctx.repo_map_text,
+                    execution_intent=execution_intent,
+                )
                 output_text = format_orchestrator_result(result) if hasattr(result, "success") else str(result)
                 success = getattr(result, "success", True)
                 status = "completed" if success else "verification_failed"

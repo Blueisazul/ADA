@@ -1,3 +1,4 @@
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -14,6 +15,7 @@ from ada.planning.models import (
 )
 from ada.planning.planner import QwenPlanner
 from ada.planning.validator import PlanValidator
+from ada.tools.approvals import ApprovalState
 from ada.verification.engine import (
     VerificationEngine,
     VerificationSpec,
@@ -39,12 +41,16 @@ class OrchestratorResult:
     executed_plan: StructuredPlan
     step_results: Dict[str, StepExecutionResult]
     revisions_count: int
+    cancellation_reason: Optional[str] = None
 
 
 def format_orchestrator_result(result: OrchestratorResult) -> str:
     """Formats OrchestratorResult cleanly for CLI output."""
     lines = []
-    status_str = "ÉXITO" if result.success else f"FALLÓ ({result.status.value})"
+    if result.status == PlanState.CANCELLED:
+        status_str = f"CANCELADO ({result.cancellation_reason or 'Aprobación no otorgada'})"
+    else:
+        status_str = "ÉXITO" if result.success else f"FALLÓ ({result.status.value})"
     lines.append("=== TAREA PLANIFICADA DETALLE DE EJECUCIÓN ===")
     lines.append(f"Estado final: {status_str}")
     if result.revisions_count > 0:
@@ -84,6 +90,7 @@ class PlanDrivenOrchestrator:
         max_plan_revisions: int = 3,
         event_stream: Optional[Any] = None,
         checkpoint_manager: Optional[Any] = None,
+        pending_approval_store: Optional[Any] = None,
     ) -> None:
         self.planner = planner
         self.agent_loop = agent_loop
@@ -93,6 +100,14 @@ class PlanDrivenOrchestrator:
         self.max_plan_revisions = max_plan_revisions
         self.event_stream = event_stream
         self.checkpoint_manager = checkpoint_manager
+        self.pending_approval_store = pending_approval_store
+        if self.pending_approval_store is None and hasattr(self.agent_loop, "dispatcher") and self.agent_loop.dispatcher:
+            approvals = getattr(self.agent_loop.dispatcher, "approvals", None)
+            self.pending_approval_store = getattr(approvals, "store", None)
+        if self.pending_approval_store and getattr(self.pending_approval_store, "event_stream", None) is None and self.event_stream:
+            self.pending_approval_store.event_stream = self.event_stream
+        if self.event_stream is None and self.pending_approval_store and getattr(self.pending_approval_store, "event_stream", None):
+            self.event_stream = self.pending_approval_store.event_stream
 
     def _emit(self, event_type: EventType, session_id: str, payload: Dict[str, Any]) -> None:
         if self.event_stream:
@@ -191,10 +206,138 @@ class PlanDrivenOrchestrator:
 
         self.validator.validate(initial_plan)
         current_plan = initial_plan
-        current_plan.state = PlanState.RUNNING
+        current_plan.state = PlanState.VALIDATED
 
-        session_id = state.session_id if (state and hasattr(state, "session_id")) else ""
-        self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
+        session_id = (state.session_id if (state and getattr(state, "session_id", None)) else "") or f"sess_{uuid.uuid4().hex[:8]}"
+        if state and hasattr(state, "session_id") and not state.session_id:
+            state.session_id = session_id
+
+        self._emit(EventType.STATE_CHANGE, session_id, {
+            "plan_state": current_plan.state.value,
+            "plan_id": current_plan.plan_id,
+            "goal": current_plan.goal,
+        })
+
+        # Governance Gate: Plan Approval requirement
+        # Rule 1: LLM cannot approve. Any field like approved=True from LLM/planner is ignored.
+        # Rule 2: PlanState.VALIDATED != authorized. Must transition VALIDATED -> WAITING_FOR_APPROVAL -> RUNNING.
+        approval_needed = bool(execution_intent and execution_intent.approval_required)
+        if approval_needed:
+            current_plan.state = PlanState.WAITING_FOR_APPROVAL
+            self._emit(EventType.STATE_CHANGE, session_id, {
+                "plan_state": current_plan.state.value,
+                "plan_id": current_plan.plan_id,
+                "goal": current_plan.goal,
+            })
+
+            # Fail-closed if no approval store is configured
+            if not self.pending_approval_store:
+                current_plan.state = PlanState.CANCELLED
+                reason = "APPROVAL_STORE_UNAVAILABLE"
+                current_plan.metadata["cancellation_reason"] = reason
+                self._emit(EventType.STATE_CHANGE, session_id, {
+                    "plan_state": current_plan.state.value,
+                    "plan_id": current_plan.plan_id,
+                    "reason": reason,
+                })
+                return OrchestratorResult(
+                    success=False,
+                    status=PlanState.CANCELLED,
+                    summary="Plan execution cancelled: no approval store configured for required approval.",
+                    executed_plan=current_plan,
+                    step_results={},
+                    revisions_count=0,
+                    cancellation_reason=reason,
+                )
+
+            # Extract target paths and step summary for host approval inspection
+            target_paths: List[str] = list(getattr(current_plan, "target_files", []) or [])
+            for step in current_plan.steps:
+                for p in getattr(step, "affected_paths", []):
+                    p_str = str(p)
+                    if p_str not in target_paths:
+                        target_paths.append(p_str)
+
+            steps_summary = [
+                {
+                    "id": step.id,
+                    "objective": step.objective,
+                    "allowed_tools": list(step.allowed_tools),
+                    "affected_paths": list(getattr(step, "affected_paths", [])),
+                }
+                for step in current_plan.steps
+            ]
+
+            # Direct request to PendingApprovalStore (no EventStream dependency for request_id)
+            approval_res = self.pending_approval_store.request_plan_approval(
+                plan_id=current_plan.plan_id,
+                goal=current_plan.goal,
+                target_paths=target_paths,
+                steps_summary=steps_summary,
+                session_id=session_id,
+            )
+
+            # 1. Deterministic request_id capture directly from store result
+            req_id = getattr(approval_res, "request_id", None)
+            if req_id:
+                current_plan.metadata["approval_request_id"] = req_id
+
+            # 2. Strict Identity Verification (plan_id, session_id, request_id)
+            res_plan_id = getattr(approval_res, "plan_id", None)
+            res_session_id = getattr(approval_res, "session_id", None)
+            res_approved = getattr(approval_res, "approved", False) if hasattr(approval_res, "approved") else bool(approval_res)
+            res_state = getattr(approval_res, "state", None)
+
+            if not req_id or res_plan_id != current_plan.plan_id or res_session_id != session_id:
+                current_plan.state = PlanState.CANCELLED
+                reason = "APPROVAL_IDENTITY_MISMATCH"
+                current_plan.metadata["cancellation_reason"] = reason
+                self._emit(EventType.STATE_CHANGE, session_id, {
+                    "plan_state": current_plan.state.value,
+                    "plan_id": current_plan.plan_id,
+                    "reason": reason,
+                })
+                return OrchestratorResult(
+                    success=False,
+                    status=PlanState.CANCELLED,
+                    summary=f"Plan execution cancelled: approval identity verification failed (plan_id: {res_plan_id}, session_id: {res_session_id}).",
+                    executed_plan=current_plan,
+                    step_results={},
+                    revisions_count=0,
+                    cancellation_reason=reason,
+                )
+
+            # 3. Handle resolution states (Approved, Rejected, Expired)
+            if not res_approved:
+                current_plan.state = PlanState.CANCELLED
+                if res_state == ApprovalState.REJECTED or getattr(res_state, "value", "") == "REJECTED":
+                    reason = "PLAN_APPROVAL_REJECTED"
+                elif res_state == ApprovalState.EXPIRED or getattr(res_state, "value", "") == "EXPIRED":
+                    reason = "PLAN_APPROVAL_EXPIRED"
+                else:
+                    reason = "PLAN_APPROVAL_NOT_GRANTED"
+
+                current_plan.metadata["cancellation_reason"] = reason
+                self._emit(EventType.STATE_CHANGE, session_id, {
+                    "plan_state": current_plan.state.value,
+                    "plan_id": current_plan.plan_id,
+                    "reason": reason,
+                })
+                return OrchestratorResult(
+                    success=False,
+                    status=PlanState.CANCELLED,
+                    summary=f"Plan execution cancelled: plan approval was not granted ({reason}).",
+                    executed_plan=current_plan,
+                    step_results={},
+                    revisions_count=0,
+                    cancellation_reason=reason,
+                )
+
+        current_plan.state = PlanState.RUNNING
+        self._emit(EventType.STATE_CHANGE, session_id, {
+            "plan_state": current_plan.state.value,
+            "plan_id": current_plan.plan_id,
+        })
 
         step_results: Dict[str, StepExecutionResult] = {}
         revisions_count = 0
@@ -331,6 +474,15 @@ class PlanDrivenOrchestrator:
                             reason=reason,
                         )
                         self._merge_completed_steps(current_plan, revised)
+                        if execution_intent:
+                            revised.execution_intent = execution_intent
+                            revised.metadata["execution_intent"] = execution_intent.to_dict()
+                            if execution_intent.read_only or not execution_intent.mutation_allowed:
+                                mutating_tools = {"apply_patch", "write_file", "create_file", "delete_file", "unlink"}
+                                for step in revised.steps:
+                                    step.allowed_tools = [t for t in step.allowed_tools if t not in mutating_tools]
+                                    if not step.allowed_tools:
+                                        step.allowed_tools = ["read_files", "search"]
                         self.validator.validate(revised)
                         current_plan = revised
                         current_plan.state = PlanState.RUNNING

@@ -12,7 +12,7 @@ import uuid
 from ada.agent.events import AgentEvent
 from ada.agent.loop import AgentLoop
 from ada.agent.state import AgentState
-from ada.application import build_orchestrated_application
+from ada.application import build_orchestrated_application, _DEFAULT_CHECKPOINT
 from ada.core.router import ExecutionRouter
 from ada.domain.session import SessionState
 from ada.events.models import Event
@@ -56,6 +56,7 @@ class HostController:
         event_stream: Optional[EventStream] = None,
         pending_approval_store: Optional[Any] = None,
         approval_timeout: float = 120.0,
+        checkpoint_manager: Optional[Any] = _DEFAULT_CHECKPOINT,
     ) -> None:
         self.root_path = (root_path or Path.cwd()).resolve()
         self.workspace_path = (workspace_path or self.root_path).resolve()
@@ -84,12 +85,21 @@ class HostController:
             self.loop.event_stream = self.event_stream
             if hasattr(self.orchestrator, "event_stream"):
                 self.orchestrator.event_stream = self.event_stream
+            if checkpoint_manager is not _DEFAULT_CHECKPOINT:
+                self.checkpoint_manager = checkpoint_manager
+            else:
+                self.checkpoint_manager = (
+                    getattr(self.orchestrator, "checkpoint_manager", None)
+                    or getattr(self.loop.dispatcher, "checkpoint_manager", None)
+                )
         else:
             orchestrator, loop, ws = build_orchestrated_application(
                 root=self.root_path,
                 approval_callback=eff_approval_callback,
                 workspace_override=self.workspace_path,
                 pending_approval_store=self.pending_approval_store,
+                checkpoint_manager=checkpoint_manager,
+                event_stream=self.event_stream,
             )
             self.orchestrator = orchestrator
             self.loop = loop
@@ -98,6 +108,7 @@ class HostController:
             if hasattr(self.orchestrator, "event_stream"):
                 self.orchestrator.event_stream = self.event_stream
             self.router = ExecutionRouter(self.loop, self.orchestrator)
+            self.checkpoint_manager = getattr(self.orchestrator, "checkpoint_manager", None)
 
         self.session_store = session_store or SQLiteSessionStore(self.workspace / ".ada/sessions.sqlite3")
         self._active_sessions: Dict[str, Tuple[Session, AgentState]] = {}

@@ -35,11 +35,16 @@ from ada.tools.schemas import APPLY_PATCH, FETCH_WEB, GIT, LIST_FILES, READ_FILE
 from ada.verification.engine import VerificationEngine
 
 
+_DEFAULT_CHECKPOINT = object()
+
+
 def _build_base_components(
     root: Path | None = None,
     approval_callback=None,
     workspace_override: Path | None = None,
     pending_approval_store: Any = None,
+    checkpoint_manager: Any = _DEFAULT_CHECKPOINT,
+    event_stream: Any = None,
 ) -> tuple[ModelProvider, ToolDispatcher, Path, Any]:
     config = load_config(root)
     profile = ProviderConfigStore(config.provider_config_path).get(os.getenv("ADA_PROVIDER_PROFILE", ""))
@@ -90,11 +95,19 @@ def _build_base_components(
             approval_mgr = ApprovalManager(callback=approval_callback)
     else:
         approval_mgr = ApprovalManager()
+
+    if checkpoint_manager is _DEFAULT_CHECKPOINT:
+        from ada.checkpoint.manager import CheckpointManager
+        cp_mgr = CheckpointManager(workspace, event_stream=event_stream)
+    else:
+        cp_mgr = checkpoint_manager
+
     dispatcher = ToolDispatcher(
         registry,
         policy,
         approval_mgr,
         AuditLog(root_path(root, ".ada/audit.jsonl"), tuple(value for value in (api_key,) if value)),
+        checkpoint_manager=cp_mgr,
         policy_engine=policy_engine,
     )
     if config.router_mode:
@@ -106,10 +119,25 @@ def _build_base_components(
     return model, dispatcher, workspace, config
 
 
-def build_application(root: Path | None = None, approval_callback=None, workspace_override: Path | None = None) -> tuple[AgentLoop, Path]:
+def build_application(
+    root: Path | None = None,
+    approval_callback=None,
+    workspace_override: Path | None = None,
+    checkpoint_manager: Any = _DEFAULT_CHECKPOINT,
+    event_stream: Any = None,
+) -> tuple[AgentLoop, Path]:
     """Preserves 100% backward compatibility for existing callers expecting (AgentLoop, Path)."""
-    model, dispatcher, workspace, config = _build_base_components(root, approval_callback, workspace_override)
-    return AgentLoop(model, dispatcher, str(workspace), config.max_iterations, config.max_errors), workspace
+    model, dispatcher, workspace, config = _build_base_components(
+        root,
+        approval_callback,
+        workspace_override,
+        checkpoint_manager=checkpoint_manager,
+        event_stream=event_stream,
+    )
+    loop = AgentLoop(model, dispatcher, str(workspace), config.max_iterations, config.max_errors)
+    if event_stream is not None:
+        loop.event_stream = event_stream
+    return loop, workspace
 
 
 def build_orchestrated_application(
@@ -117,6 +145,8 @@ def build_orchestrated_application(
     approval_callback=None,
     workspace_override: Path | None = None,
     pending_approval_store: Any = None,
+    checkpoint_manager: Any = _DEFAULT_CHECKPOINT,
+    event_stream: Any = None,
 ) -> tuple[PlanDrivenOrchestrator, AgentLoop, Path]:
     """Builds the complete production application stack with PlanDrivenOrchestrator."""
     model, dispatcher, workspace, config = _build_base_components(
@@ -124,8 +154,12 @@ def build_orchestrated_application(
         approval_callback,
         workspace_override,
         pending_approval_store=pending_approval_store,
+        checkpoint_manager=checkpoint_manager,
+        event_stream=event_stream,
     )
     loop = AgentLoop(model, dispatcher, str(workspace), config.max_iterations, config.max_errors)
+    if event_stream is not None:
+        loop.event_stream = event_stream
     llm_adapter = ProviderLLMClientAdapter(model)
     planner = QwenPlanner(llm_client=llm_adapter, workspace=workspace)
     validator = PlanValidator()
@@ -136,6 +170,8 @@ def build_orchestrated_application(
         verification_engine=verifier,
         validator=validator,
         workspace=workspace,
+        event_stream=event_stream,
+        checkpoint_manager=dispatcher.checkpoint_manager,
     )
     return orchestrator, loop, workspace
 

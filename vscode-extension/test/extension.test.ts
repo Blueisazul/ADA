@@ -21,18 +21,19 @@ describe('ADA VS Code Extension Scaffold Tests', () => {
         deactivate();
     });
 
-    it('should activate extension and register all five MVP commands without error', () => {
+    it('should activate extension and register all six MVP commands and UI elements without error', () => {
         activate(mockContext as any);
 
-        // 1. Verify 5 commands + 1 output channel registered in subscriptions
-        assert.strictEqual(mockContext.subscriptions.length, 6, 'Must push 5 commands and 1 output channel to subscriptions');
+        // 1. Verify 6 commands + 1 output channel + 1 status bar item registered in subscriptions
+        assert.strictEqual(mockContext.subscriptions.length, 8, 'Must push 6 commands, 1 output channel, and 1 status bar item to subscriptions');
 
-        // 2. Verify all five commands are registered by exact name
+        // 2. Verify all six commands are registered by exact name
         assert.ok(registeredCommands.has(COMMANDS.START), 'ada.start must be registered');
         assert.ok(registeredCommands.has(COMMANDS.STOP), 'ada.stop must be registered');
         assert.ok(registeredCommands.has(COMMANDS.SEND_MESSAGE), 'ada.sendMessage must be registered');
         assert.ok(registeredCommands.has(COMMANDS.CANCEL), 'ada.cancel must be registered');
         assert.ok(registeredCommands.has(COMMANDS.RESTART), 'ada.restart must be registered');
+        assert.ok(registeredCommands.has(COMMANDS.SET_MODE), 'ada.setMode must be registered');
     });
 
     it('should not spawn or execute Python during activation', () => {
@@ -113,6 +114,14 @@ describe('ADA VS Code Extension Scaffold Tests', () => {
             createdOutputChannel!.lines.some(l => l.includes('Command executed: ADA: Restart')),
             'Output channel must log restart execution'
         );
+
+        // Invoke ada.setMode
+        const setModeHandler = registeredCommands.get(COMMANDS.SET_MODE)!;
+        setModeHandler();
+        assert.ok(
+            createdOutputChannel!.lines.some(l => l.includes('Command executed: ADA: Set Mode')),
+            'Output channel must log setMode execution'
+        );
     });
 
     it('should register output channel in context.subscriptions for canonical lifecycle disposal (H1)', () => {
@@ -144,10 +153,10 @@ describe('ADA VS Code Extension Scaffold Tests', () => {
         const mainPath = path.resolve(__dirname, '../../', pkg.main);
         assert.ok(fs.existsSync(mainPath), `package.json.main (${pkg.main}) must exist on disk at ${mainPath}`);
 
-        // 2. Verify contributes.commands contains exactly the 5 MVP commands derived from COMMANDS
+        // 2. Verify contributes.commands contains exactly the 6 MVP commands derived from COMMANDS
         assert.ok(pkg.contributes && Array.isArray(pkg.contributes.commands), 'package.json must declare contributes.commands');
         const manifestCommands = pkg.contributes.commands;
-        assert.strictEqual(manifestCommands.length, 5, 'Must contain exactly 5 commands in manifest');
+        assert.strictEqual(manifestCommands.length, 6, 'Must contain exactly 6 commands in manifest');
 
         const manifestCommandIds = manifestCommands.map((c: any) => c.command).sort();
         const expectedCommandIds = Object.values(COMMANDS).slice().sort();
@@ -162,6 +171,7 @@ describe('ADA VS Code Extension Scaffold Tests', () => {
             [COMMANDS.SEND_MESSAGE]: 'ADA: Send Message',
             [COMMANDS.CANCEL]: 'ADA: Cancel',
             [COMMANDS.RESTART]: 'ADA: Restart',
+            [COMMANDS.SET_MODE]: 'ADA: Set Mode',
         };
         for (const cmd of manifestCommands) {
             assert.strictEqual(cmd.title, expectedTitles[cmd.command], `Command ${cmd.command} must have exact expected title`);

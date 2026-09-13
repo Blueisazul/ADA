@@ -12,8 +12,33 @@ export class MockOutputChannel {
         this.lines.push(line);
     }
 
+    show(_preserveFocus?: boolean): void {
+        // Mock show
+    }
+
     dispose(): void {
         this.isDisposed = true;
+    }
+}
+
+export class MockStatusBarItem {
+    public text: string = '';
+    public tooltip: string | undefined = undefined;
+    public command: string | undefined = undefined;
+    public isVisible: boolean = false;
+    public isDisposed: boolean = false;
+
+    show(): void {
+        this.isVisible = true;
+    }
+
+    hide(): void {
+        this.isVisible = false;
+    }
+
+    dispose(): void {
+        this.isDisposed = true;
+        this.isVisible = false;
     }
 }
 
@@ -22,6 +47,13 @@ export const informationMessages: string[] = [];
 export const errorMessages: string[] = [];
 export const warningMessages: string[] = [];
 export let createdOutputChannel: MockOutputChannel | undefined;
+export let createdStatusBarItem: MockStatusBarItem | undefined;
+export let mockQuickPickResult: any = undefined;
+export let mockInformationMessageResult: string | undefined | null = null;
+export let mockWarningMessageResult: string | undefined | null = null;
+export let mockErrorMessageResult: string | undefined | null = null;
+export let mockInputBoxResult: string | undefined | null = null;
+export let workspaceFolderChangeListeners: ((e: any) => any)[] = [];
 export let mockWorkspaceFolders: any[] | undefined = [
     { uri: { fsPath: '/test/workspace' } }
 ];
@@ -35,6 +67,13 @@ export const mockVscode = {
                     registeredCommands.delete(command);
                 }
             };
+        },
+        executeCommand(command: string, ...args: any[]): Promise<any> {
+            const handler = registeredCommands.get(command);
+            if (handler) {
+                return Promise.resolve(handler(...args));
+            }
+            return Promise.resolve(undefined);
         }
     },
     window: {
@@ -42,20 +81,45 @@ export const mockVscode = {
             createdOutputChannel = new MockOutputChannel(name);
             return createdOutputChannel;
         },
+        createStatusBarItem(_alignment?: number, _priority?: number): MockStatusBarItem {
+            createdStatusBarItem = new MockStatusBarItem();
+            return createdStatusBarItem;
+        },
         showInformationMessage(message: string, ...items: string[]): Promise<string | undefined> {
             informationMessages.push(message);
+            if (mockInformationMessageResult !== null) {
+                return Promise.resolve(mockInformationMessageResult ?? undefined);
+            }
             return Promise.resolve(items[0] || message);
         },
         showErrorMessage(message: string, ...items: string[]): Promise<string | undefined> {
             errorMessages.push(message);
+            if (mockErrorMessageResult !== null) {
+                return Promise.resolve(mockErrorMessageResult ?? undefined);
+            }
             return Promise.resolve(items[0] || message);
         },
         showWarningMessage(message: string, ...items: string[]): Promise<string | undefined> {
             warningMessages.push(message);
+            if (mockWarningMessageResult !== null) {
+                return Promise.resolve(mockWarningMessageResult ?? undefined);
+            }
             return Promise.resolve(items[0] || message);
         },
         showInputBox(_options?: any): Promise<string | undefined> {
+            if (mockInputBoxResult !== null) {
+                return Promise.resolve(mockInputBoxResult ?? undefined);
+            }
             return Promise.resolve('test prompt');
+        },
+        showQuickPick(items: any[] | Promise<any[]>, _options?: any): Promise<any> {
+            if (mockQuickPickResult !== undefined) {
+                return Promise.resolve(mockQuickPickResult);
+            }
+            if (Array.isArray(items) && items.length > 0) {
+                return Promise.resolve(items[0]);
+            }
+            return Promise.resolve(undefined);
         },
         withProgress(_options: any, task: (progress: any, token: any) => Promise<any>): Promise<any> {
             return task(
@@ -63,6 +127,10 @@ export const mockVscode = {
                 { onCancellationRequested: (_cb: any) => ({ dispose: () => {} }) }
             );
         }
+    },
+    StatusBarAlignment: {
+        Left: 1,
+        Right: 2,
     },
     ProgressLocation: {
         SourceControl: 1,
@@ -73,8 +141,19 @@ export const mockVscode = {
         get workspaceFolders() {
             return mockWorkspaceFolders;
         },
-        onDidChangeWorkspaceFolders(_listener: any): MockDisposable {
-            return { dispose: () => {} };
+        set workspaceFolders(folders: any[] | undefined) {
+            mockWorkspaceFolders = folders;
+        },
+        onDidChangeWorkspaceFolders(listener: any): MockDisposable {
+            workspaceFolderChangeListeners.push(listener);
+            return {
+                dispose: () => {
+                    const idx = workspaceFolderChangeListeners.indexOf(listener);
+                    if (idx >= 0) {
+                        workspaceFolderChangeListeners.splice(idx, 1);
+                    }
+                }
+            };
         }
     }
 };
@@ -85,6 +164,13 @@ export function resetMocks(): void {
     errorMessages.length = 0;
     warningMessages.length = 0;
     createdOutputChannel = undefined;
+    createdStatusBarItem = undefined;
+    mockQuickPickResult = undefined;
+    mockInformationMessageResult = null;
+    mockWarningMessageResult = null;
+    mockErrorMessageResult = null;
+    mockInputBoxResult = null;
+    workspaceFolderChangeListeners.length = 0;
     mockWorkspaceFolders = [
         { uri: { fsPath: '/test/workspace' } }
     ];

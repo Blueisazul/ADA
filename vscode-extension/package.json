@@ -35,6 +35,10 @@
       {
         "command": "ada.restart",
         "title": "ADA: Restart"
+      },
+      {
+        "command": "ada.setMode",
+        "title": "ADA: Set Mode"
       }
     ]
   },

@@ -1,8 +1,12 @@
 import * as vscode from 'vscode';
 import { AdaSessionController } from './sessionController';
+import { StatusBarManager } from './ui/statusBar';
+import { ConversationFormatter } from './ui/conversationFormatter';
+import { ApprovalDialogManager } from './ui/approvalDialog';
 
 let outputChannel: vscode.OutputChannel | undefined;
 let activeController: AdaSessionController | undefined;
+let statusBarManager: StatusBarManager | undefined;
 let wsWatcher: vscode.Disposable | undefined;
 
 export const COMMANDS = {
@@ -11,6 +15,7 @@ export const COMMANDS = {
     SEND_MESSAGE: 'ada.sendMessage',
     CANCEL: 'ada.cancel',
     RESTART: 'ada.restart',
+    SET_MODE: 'ada.setMode',
 } as const;
 
 export function getOutputChannel(): vscode.OutputChannel {
@@ -28,11 +33,20 @@ export function setSessionController(controller: AdaSessionController | undefine
     activeController = controller;
 }
 
+export function getStatusBarManager(): StatusBarManager | undefined {
+    return statusBarManager;
+}
+
 export function wireSessionController(
     controller: AdaSessionController,
-    channel: vscode.OutputChannel
+    channel: vscode.OutputChannel,
+    sbManager?: StatusBarManager
 ): vscode.Disposable[] {
     const disposables: vscode.Disposable[] = [];
+
+    if (sbManager) {
+        sbManager.bindController(controller);
+    }
 
     disposables.push(
         controller.onStateChange((evt) => {
@@ -42,26 +56,16 @@ export function wireSessionController(
 
     disposables.push(
         controller.onEvent((notif) => {
-            const p = notif.params;
-            channel.appendLine(`[ADA Event] [${p?.event_type}] ${JSON.stringify(p?.payload || {})}`);
+            const formatted = ConversationFormatter.formatEvent(notif);
+            if (formatted) {
+                channel.appendLine(formatted);
+            }
         })
     );
 
     disposables.push(
         controller.onApprovalRequested(async (req) => {
-            channel.appendLine(`[ADA Approval] Request ${req.requestId} for '${req.toolName}': ${req.reason}`);
-            const selection = await vscode.window.showInformationMessage(
-                `ADA requires approval to execute tool '${req.toolName}'. Reason: ${req.reason}`,
-                'Approve',
-                'Reject'
-            );
-            const approved = selection === 'Approve';
-            try {
-                await controller.resolveApproval(req.requestId, approved);
-                channel.appendLine(`[ADA Approval] Request ${req.requestId} resolved as: ${approved ? 'APPROVED' : 'REJECTED'}`);
-            } catch (err: any) {
-                channel.appendLine(`[ADA Approval Error] Failed to resolve ${req.requestId}: ${err.message || err}`);
-            }
+            await ApprovalDialogManager.handleApprovalRequest(req, controller, channel);
         })
     );
 
@@ -78,6 +82,10 @@ export function activate(context: vscode.ExtensionContext): void {
     const channel = getOutputChannel();
     channel.appendLine('[ADA Host Scaffold] Extension activated on demand.');
 
+    const statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+    statusBarManager = new StatusBarManager(statusBarItem);
+    statusBarManager.update('STOPPED');
+
     const startCmd = vscode.commands.registerCommand(COMMANDS.START, async () => {
         channel.appendLine('[ADA Host Scaffold] Command executed: ADA: Start');
         vscode.window.showInformationMessage('ADA: Start command invoked (Scaffold ready)');
@@ -90,18 +98,22 @@ export function activate(context: vscode.ExtensionContext): void {
             return;
         }
 
+        channel.show(true);
         const rootPath = folders[0].uri.fsPath;
         if (!activeController || activeController.state === 'DISPOSED') {
             activeController = new AdaSessionController({
                 workspaceRoot: rootPath,
                 logger: (msg) => channel.appendLine(`[ADA Client] ${msg}`),
             });
-            wireSessionController(activeController, channel);
+            wireSessionController(activeController, channel, statusBarManager);
         }
 
         try {
             await activeController.start();
+            channel.appendLine(`\n================================================================================`);
             channel.appendLine(`[ADA Host] Session started: ${activeController.sessionInfo?.sessionId} (Mode: ${activeController.sessionInfo?.activeMode})`);
+            channel.appendLine(`Workspace: ${activeController.sessionInfo?.workspaceRoot}`);
+            channel.appendLine(`================================================================================\n`);
         } catch (err: any) {
             channel.appendLine(`[ADA Error] Failed to start ADA: ${err.message || err}`);
             vscode.window.showErrorMessage(`Failed to start ADA: ${err.message || err}`);
@@ -131,11 +143,17 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showInformationMessage('ADA: Send Message command invoked (Scaffold ready)');
 
         if (!activeController || activeController.state === 'STOPPED') {
-            vscode.window.showWarningMessage('ADA is not running. Please start ADA first.');
+            const choice = await vscode.window.showWarningMessage('ADA is not running. Please start ADA first.', 'Start ADA');
+            if (choice === 'Start ADA') {
+                await vscode.commands.executeCommand(COMMANDS.START);
+            }
             return;
         }
         if (activeController.state === 'EXECUTING') {
-            vscode.window.showWarningMessage('ADA is currently executing a task. Please wait or cancel.');
+            const choice = await vscode.window.showWarningMessage('ADA is currently executing a task.', 'Cancel Task');
+            if (choice === 'Cancel Task') {
+                await vscode.commands.executeCommand(COMMANDS.CANCEL);
+            }
             return;
         }
         if (activeController.state !== 'RUNNING') {
@@ -145,12 +163,14 @@ export function activate(context: vscode.ExtensionContext): void {
 
         const prompt = await vscode.window.showInputBox({
             prompt: 'Enter your instruction for ADA',
-            placeHolder: 'e.g. Implement user login flow',
+            placeHolder: 'e.g. Analyze this project and propose test improvements',
         });
 
         if (!prompt || prompt.trim() === '') {
             return;
         }
+
+        channel.show(true);
 
         await vscode.window.withProgress(
             {
@@ -160,19 +180,15 @@ export function activate(context: vscode.ExtensionContext): void {
             },
             async (_progress, token) => {
                 token.onCancellationRequested(() => {
-                    channel.appendLine('[ADA Host] Cancellation requested by user.');
+                    channel.appendLine('\n⚠ [ADA Host] Cancellation requested by user.');
                     activeController?.cancel();
                 });
 
                 try {
-                    channel.appendLine(`[ADA User Prompt] ${prompt}`);
                     const result = await activeController!.sendMessage(prompt);
-                    channel.appendLine(`[ADA Result] Status: ${result.status}, Success: ${result.success}`);
-                    if (result.output) {
-                        channel.appendLine(`[ADA Output]\n${result.output}`);
-                    }
+                    channel.appendLine(ConversationFormatter.formatFinalResult(result.output, result.status, result.success));
                 } catch (err: any) {
-                    channel.appendLine(`[ADA Error] Execution error: ${err.message || err}`);
+                    channel.appendLine(`\n❌ [ADA Error] Execution error: ${err.message || err}`);
                     vscode.window.showErrorMessage(`ADA execution error: ${err.message || err}`);
                 }
             }
@@ -200,6 +216,7 @@ export function activate(context: vscode.ExtensionContext): void {
         channel.appendLine('[ADA Host Scaffold] Command executed: ADA: Restart');
         vscode.window.showInformationMessage('ADA: Restart command invoked (Scaffold ready)');
 
+        channel.show(true);
         if (!activeController || activeController.state === 'DISPOSED') {
             const folders = vscode.workspace.workspaceFolders;
             if (!folders || folders.length === 0) {
@@ -210,7 +227,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 workspaceRoot: folders[0].uri.fsPath,
                 logger: (msg) => channel.appendLine(`[ADA Client] ${msg}`),
             });
-            wireSessionController(activeController, channel);
+            wireSessionController(activeController, channel, statusBarManager);
             try {
                 await activeController.start();
             } catch (err: any) {
@@ -221,10 +238,49 @@ export function activate(context: vscode.ExtensionContext): void {
 
         try {
             await activeController.restart();
+            channel.appendLine(`\n================================================================================`);
             channel.appendLine(`[ADA Host] Session restarted: ${activeController.sessionInfo?.sessionId}`);
+            channel.appendLine(`================================================================================\n`);
         } catch (err: any) {
             channel.appendLine(`[ADA Error] Restart failed: ${err.message || err}`);
             vscode.window.showErrorMessage(`Failed to restart ADA: ${err.message || err}`);
+        }
+    });
+
+    const setModeCmd = vscode.commands.registerCommand(COMMANDS.SET_MODE, async () => {
+        channel.appendLine('[ADA Host Scaffold] Command executed: ADA: Set Mode');
+        vscode.window.showInformationMessage('ADA: Set Mode command invoked (Scaffold ready)');
+
+        if (!activeController || activeController.state === 'STOPPED') {
+            const choice = await vscode.window.showWarningMessage('ADA is not running. Please start ADA first.', 'Start ADA');
+            if (choice === 'Start ADA') {
+                await vscode.commands.executeCommand(COMMANDS.START);
+            }
+            return;
+        }
+
+        const items: { label: string; description: string; mode: 'ASK' | 'ARCHITECT' | 'CODE' }[] = [
+            { label: 'CODE', description: 'Active implementation. Can edit files and execute tools.', mode: 'CODE' },
+            { label: 'ARCHITECT', description: 'Design and planning. Produces technical designs.', mode: 'ARCHITECT' },
+            { label: 'ASK', description: 'Read-only consultation. Does not mutate files or execute tools.', mode: 'ASK' },
+        ];
+
+        const selection = await vscode.window.showQuickPick(items, {
+            placeHolder: 'Select active mode for ADA',
+        });
+
+        if (!selection) {
+            return;
+        }
+
+        try {
+            const newMode = await activeController.setMode(selection.mode);
+            statusBarManager?.update(activeController.state, newMode);
+            channel.appendLine(`[ADA State] Mode switched to: ${newMode}`);
+            vscode.window.showInformationMessage(`ADA: Mode switched to ${newMode}`);
+        } catch (err: any) {
+            channel.appendLine(`[ADA Error] Failed to switch mode: ${err.message || err}`);
+            vscode.window.showErrorMessage(`Failed to switch mode: ${err.message || err}`);
         }
     });
 
@@ -237,7 +293,7 @@ export function activate(context: vscode.ExtensionContext): void {
         });
     }
 
-    context.subscriptions.push(startCmd, stopCmd, sendMsgCmd, cancelCmd, restartCmd, channel);
+    context.subscriptions.push(startCmd, stopCmd, sendMsgCmd, cancelCmd, restartCmd, setModeCmd, channel, statusBarItem);
 }
 
 export function deactivate(): void {
@@ -245,10 +301,13 @@ export function deactivate(): void {
         activeController.dispose();
         activeController = undefined;
     }
+    if (statusBarManager) {
+        statusBarManager.dispose();
+        statusBarManager = undefined;
+    }
     if (wsWatcher) {
         wsWatcher.dispose();
         wsWatcher = undefined;
     }
-    // Single canonical owner: context.subscriptions handles disposing the OutputChannel.
     outputChannel = undefined;
 }

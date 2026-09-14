@@ -3,9 +3,11 @@ ADA vNext — Verification Engine
 Provides declarative artifact and outcome verification checks, separating execution success from domain validation.
 """
 
+import ast
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+import hashlib
 from pathlib import Path
 import time
 import uuid
@@ -14,6 +16,7 @@ from typing import Any, Dict, List, Optional, Union
 from ada.core.models import Project, Task
 from ada.security.policy import PathPolicy
 from ada.execution.sandbox import AppContainerSandbox, CommandSpec, TaskExecutor, TaskExecutionResult
+from ada.checkpoint.git_backend import compute_sha256
 
 class VerificationStatus(str, Enum):
     PENDING = "PENDING"
@@ -140,6 +143,211 @@ class CommandCheck(BaseVerificationCheck):
         return VerificationCheckResult(
             check_id=self.check_id, name=self.name, passed=passed, required=self.required, details=details
         )
+
+class FileModifiedCheck(BaseVerificationCheck):
+    """
+    Verifies that a file was created or modified.
+    If the file existed beforehand (pre_hash is provided or existed_before=True),
+    verification FAILS if the current hash equals pre_hash (no mutation detected).
+    If the file was not pre-existing (pre_hash is None and existed_before=False),
+    verification PASSES if the file now exists as a regular file.
+    """
+    def __init__(
+        self,
+        relative_path: str,
+        pre_hash: Optional[str] = None,
+        existed_before: Optional[bool] = None,
+        required: bool = True,
+        name: Optional[str] = None,
+        check_id: Optional[str] = None,
+    ) -> None:
+        chk_name = name or f"File Modified: {relative_path}"
+        super().__init__(name=chk_name, required=required, check_id=check_id)
+        self.relative_path = str(relative_path).strip()
+        self.pre_hash = pre_hash.strip().lower() if isinstance(pre_hash, str) and pre_hash.strip() else pre_hash
+        self.existed_before = existed_before if existed_before is not None else (pre_hash is not None)
+
+    def run(self, project: Project, task: Task) -> VerificationCheckResult:
+        try:
+            policy = PathPolicy(project.workspace)
+            target = policy.validate_path(Path(project.workspace) / self.relative_path)
+
+            if not target.exists():
+                return VerificationCheckResult(
+                    check_id=self.check_id,
+                    name=self.name,
+                    passed=False,
+                    required=self.required,
+                    details=f"File '{self.relative_path}' does not exist",
+                    metadata={"relative_path": self.relative_path, "pre_hash": self.pre_hash, "current_hash": None},
+                )
+
+            if not target.is_file():
+                return VerificationCheckResult(
+                    check_id=self.check_id,
+                    name=self.name,
+                    passed=False,
+                    required=self.required,
+                    details=f"Path '{self.relative_path}' is a directory, not a regular file",
+                    metadata={"relative_path": self.relative_path, "pre_hash": self.pre_hash, "current_hash": None},
+                )
+
+            # Validate pre_hash format if provided
+            if self.pre_hash is not None:
+                if not isinstance(self.pre_hash, str) or len(self.pre_hash) != 64 or not all(c in "0123456789abcdef" for c in self.pre_hash):
+                    return VerificationCheckResult(
+                        check_id=self.check_id,
+                        name=self.name,
+                        passed=False,
+                        required=self.required,
+                        details=f"Invalid pre_hash format for '{self.relative_path}': expected 64-character hex string",
+                        metadata={"relative_path": self.relative_path, "pre_hash": self.pre_hash, "error": "invalid_pre_hash"},
+                    )
+
+            current_hash = compute_sha256(target)
+            if current_hash is None:
+                return VerificationCheckResult(
+                    check_id=self.check_id,
+                    name=self.name,
+                    passed=False,
+                    required=self.required,
+                    details=f"Could not compute SHA-256 hash for '{self.relative_path}'",
+                    metadata={"relative_path": self.relative_path, "pre_hash": self.pre_hash, "current_hash": None},
+                )
+
+            if self.existed_before or self.pre_hash is not None:
+                if self.pre_hash is None:
+                    return VerificationCheckResult(
+                        check_id=self.check_id,
+                        name=self.name,
+                        passed=False,
+                        required=self.required,
+                        details=f"Invalid pre_hash for '{self.relative_path}': pre_hash is required when existed_before is True",
+                        metadata={"relative_path": self.relative_path, "pre_hash": None, "current_hash": current_hash},
+                    )
+
+                if current_hash == self.pre_hash:
+                    passed = False
+                    details = f"File '{self.relative_path}' was not modified (hash unchanged: {current_hash})"
+                else:
+                    passed = True
+                    details = f"File '{self.relative_path}' was modified (hash changed: {self.pre_hash[:8]}... -> {current_hash[:8]}...)"
+            else:
+                passed = True
+                details = f"File '{self.relative_path}' was created (hash: {current_hash[:8]}...)"
+
+            meta = {
+                "relative_path": self.relative_path,
+                "pre_hash": self.pre_hash,
+                "current_hash": current_hash,
+                "existed_before": self.existed_before,
+            }
+        except Exception as ex:
+            passed = False
+            details = f"Error validating file modification for '{self.relative_path}': {ex}"
+            meta = {"relative_path": self.relative_path, "error": str(ex)}
+
+        return VerificationCheckResult(
+            check_id=self.check_id,
+            name=self.name,
+            passed=passed,
+            required=self.required,
+            details=details,
+            metadata=meta,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = super().to_dict()
+        d.update({
+            "relative_path": self.relative_path,
+            "pre_hash": self.pre_hash,
+            "existed_before": self.existed_before,
+        })
+        return d
+
+class PythonSyntaxCheck(BaseVerificationCheck):
+    """
+    Statically verifies that a Python file (.py) is syntactically valid via ast.parse().
+    Does NOT execute code, import modules, or invoke subprocesses.
+    Captures line numbers, column offsets, and error messages upon SyntaxError.
+    """
+    def __init__(
+        self,
+        relative_path: str,
+        required: bool = True,
+        name: Optional[str] = None,
+        check_id: Optional[str] = None,
+    ) -> None:
+        chk_name = name or f"Python Syntax: {relative_path}"
+        super().__init__(name=chk_name, required=required, check_id=check_id)
+        self.relative_path = str(relative_path).strip()
+
+    def run(self, project: Project, task: Task) -> VerificationCheckResult:
+        try:
+            policy = PathPolicy(project.workspace)
+            target = policy.validate_path(Path(project.workspace) / self.relative_path)
+
+            if not target.exists():
+                return VerificationCheckResult(
+                    check_id=self.check_id,
+                    name=self.name,
+                    passed=False,
+                    required=self.required,
+                    details=f"File '{self.relative_path}' does not exist",
+                    metadata={"relative_path": self.relative_path, "error": "file_not_found"},
+                )
+
+            if not target.is_file():
+                return VerificationCheckResult(
+                    check_id=self.check_id,
+                    name=self.name,
+                    passed=False,
+                    required=self.required,
+                    details=f"Path '{self.relative_path}' is a directory, not a regular file",
+                    metadata={"relative_path": self.relative_path, "error": "is_directory"},
+                )
+
+            source_bytes = target.read_bytes()
+            source_text = source_bytes.decode("utf-8")
+            ast.parse(source_text, filename=str(target))
+            passed = True
+            details = f"File '{self.relative_path}' is syntactically valid Python"
+            meta = {"relative_path": self.relative_path}
+        except SyntaxError as syn_err:
+            passed = False
+            line_no = syn_err.lineno
+            col_offset = syn_err.offset
+            msg = syn_err.msg
+            details = f"SyntaxError in '{self.relative_path}' at line {line_no}, col {col_offset}: {msg}"
+            meta = {
+                "relative_path": self.relative_path,
+                "error": "SyntaxError",
+                "lineno": line_no,
+                "col_offset": col_offset,
+                "msg": msg,
+            }
+        except UnicodeDecodeError as u_err:
+            passed = False
+            details = f"Encoding error reading '{self.relative_path}': {u_err}"
+            meta = {"relative_path": self.relative_path, "error": "UnicodeDecodeError"}
+        except Exception as ex:
+            passed = False
+            details = f"Error validating Python syntax for '{self.relative_path}': {ex}"
+            meta = {"relative_path": self.relative_path, "error": str(ex)}
+
+        return VerificationCheckResult(
+            check_id=self.check_id,
+            name=self.name,
+            passed=passed,
+            required=self.required,
+            details=details,
+            metadata=meta,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = super().to_dict()
+        d.update({"relative_path": self.relative_path})
+        return d
 
 class VerificationSpec:
     def __init__(self, checks: Optional[List[BaseVerificationCheck]] = None) -> None:

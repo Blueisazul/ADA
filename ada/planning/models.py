@@ -7,7 +7,7 @@ Provides dataclasses and enums for structured, DAG-based executable plans.
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional
 import uuid
 
 
@@ -176,6 +176,17 @@ class StructuredPlan:
                 return step
         return None
 
+    @property
+    def affected_paths(self) -> List[str]:
+        """Returns the unique sorted list of all affected paths across all steps."""
+        paths: List[str] = []
+        for step in self.steps:
+            for p in getattr(step, "affected_paths", []):
+                p_str = str(p).strip()
+                if p_str and p_str not in paths:
+                    paths.append(p_str)
+        return sorted(paths)
+
     def to_task_tree(self, project_id: str = "default_project") -> Any:
         """Adapter method converting StructuredPlan DTO into a canonical domain TaskTree."""
         from ada.domain.task_tree import TaskTree
@@ -221,3 +232,16 @@ class StructuredPlan:
             revisions=revisions,
             metadata=dict(data.get("metadata", {})),
         )
+
+
+@dataclass(frozen=True)
+class PlanAuthorizedScope:
+    """
+    Immutable authorization ceiling established upon human plan approval.
+    Defines the upper bound of target paths and mutating tools permissible
+    during plan execution and replanning.
+    """
+    authorized_paths: FrozenSet[str]
+    authorized_mutating_tools: FrozenSet[str]
+    initial_request_id: str
+    plan_id: str

@@ -230,6 +230,11 @@ class QwenPlanner:
         revisions = list(previous_plan.revisions) + [rev_record]
         now = datetime.now(timezone.utc).isoformat()
 
+        # Fix Requirement 11: Candidate plan MUST NOT inherit active approval_request_id
+        meta = dict(previous_plan.metadata)
+        if "approval_request_id" in meta:
+            meta["superseded_approval_request_id"] = meta.pop("approval_request_id")
+
         return StructuredPlan(
             plan_id=previous_plan.plan_id,
             goal=previous_plan.goal,
@@ -239,7 +244,7 @@ class QwenPlanner:
             created_at=previous_plan.created_at,
             updated_at=now,
             revisions=revisions,
-            metadata=dict(previous_plan.metadata),
+            metadata=meta,
         )
 
     def _parse_json_response(self, text: str, fallback_goal: str) -> Dict[str, Any]:

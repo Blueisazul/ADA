@@ -1,7 +1,9 @@
+import os
+import sys
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
 from ada.events import Event, EventType
 from ada.agent.loop import AgentLoop
@@ -12,9 +14,12 @@ from ada.planning.models import (
     PlanStepState,
     PlanStep,
     StructuredPlan,
+    PlanAuthorizedScope,
 )
 from ada.planning.planner import QwenPlanner
+from ada.planning.policy import ExecutionIntent
 from ada.planning.validator import PlanValidator
+from ada.security.policy import PathTraversalError, WorkspaceViolationError
 from ada.tools.approvals import ApprovalState
 from ada.verification.engine import (
     VerificationEngine,
@@ -22,6 +27,90 @@ from ada.verification.engine import (
     VerificationResult,
     FileExistsCheck,
 )
+
+MUTATING_TOOLS: FrozenSet[str] = frozenset({
+    "write_file",
+    "apply_patch",
+    "delete_file",
+    "unlink",
+    "create_file",
+})
+
+
+def is_mutating_tool(tool_name: str) -> bool:
+    """
+    Determines if tool is canonically mutating for plan scope authorization.
+    Only purely mutating filesystem tools are classified as mutating at the plan level.
+    Mixed-capability tools (such as 'git') and execution tools (such as 'run_tests')
+    are not classified as purely mutating at the plan level; their specific actions
+    and operations are authorized dynamically by PolicyEngine at runtime.
+    """
+    clean = str(tool_name).strip().lower()
+    return clean in MUTATING_TOOLS
+
+
+def normalize_plan_path(path: str, workspace: Optional[Union[str, Path]] = None) -> str:
+    """
+    Deterministic canonical path normalization for plan affected paths and target paths.
+    Consistent with PathPolicy and OS case-sensitivity.
+    Strips quotes, backticks, whitespace, leading/trailing slashes, and redundant './'.
+    Collapses relative directory traversal (e.g. 'subdir/../calculator.py' -> 'calculator.py').
+    Rejects traversal that escapes the root ('../../foo.py') via PathTraversalError.
+    Rejects absolute paths outside workspace via WorkspaceViolationError.
+    On Windows, normalizes case-insensitively (e.g. 'CALCULATOR.PY' -> 'calculator.py').
+    """
+    if not path or not isinstance(path, str):
+        return ""
+    clean = path.strip("`'\" \t\r\n").replace("\\", "/")
+    if not clean:
+        return ""
+
+    ws_path: Optional[Path] = None
+    if workspace:
+        ws_path = Path(workspace).resolve()
+
+    p = Path(clean)
+    if p.is_absolute():
+        if ws_path:
+            try:
+                resolved = p.resolve()
+                rel = resolved.relative_to(ws_path)
+                norm = str(rel).replace("\\", "/")
+            except ValueError:
+                raise WorkspaceViolationError(f"Absolute path '{path}' escapes workspace '{workspace}'")
+        else:
+            raise WorkspaceViolationError(f"Absolute path '{path}' outside workspace boundary")
+    else:
+        norm = os.path.normpath(clean).replace("\\", "/")
+        if norm.startswith("../") or norm == "..":
+            raise PathTraversalError(f"Path traversal sequence escapes boundary in '{path}'")
+        if ws_path:
+            resolved = (ws_path / norm).resolve()
+            try:
+                rel = resolved.relative_to(ws_path)
+                norm = str(rel).replace("\\", "/")
+            except ValueError:
+                raise WorkspaceViolationError(f"Path '{path}' escapes workspace '{workspace}'")
+
+    if norm in (".", "/"):
+        return ""
+    norm = norm.lstrip("/")
+    if norm.startswith("./"):
+        norm = norm[2:]
+
+    # Case normalization for case-insensitive filesystems (Windows)
+    if os.name == "nt" or sys.platform == "win32":
+        norm = norm.lower()
+
+    return norm
+
+
+def safe_normalize_plan_path(path: str, workspace: Optional[Union[str, Path]] = None) -> Optional[str]:
+    """Attempts normalization; returns None if path is invalid, traversal, or escape."""
+    try:
+        return normalize_plan_path(path, workspace)
+    except (PathTraversalError, WorkspaceViolationError):
+        return None
 
 
 @dataclass
@@ -79,6 +168,7 @@ class PlanDrivenOrchestrator:
     Coordinates the high-level PLAN -> EXECUTE -> VERIFY -> REPLAN lifecycle.
     Acts strictly as an orchestrator without directly executing tools or performing filesystem checks.
     """
+    MUTATING_TOOLS: FrozenSet[str] = MUTATING_TOOLS
 
     def __init__(
         self,
@@ -108,6 +198,7 @@ class PlanDrivenOrchestrator:
             self.pending_approval_store.event_stream = self.event_stream
         if self.event_stream is None and self.pending_approval_store and getattr(self.pending_approval_store, "event_stream", None):
             self.event_stream = self.pending_approval_store.event_stream
+        self.MUTATING_TOOLS = MUTATING_TOOLS
 
     def _emit(self, event_type: EventType, session_id: str, payload: Dict[str, Any]) -> None:
         if self.event_stream:
@@ -217,6 +308,39 @@ class PlanDrivenOrchestrator:
             "plan_id": current_plan.plan_id,
             "goal": current_plan.goal,
         })
+
+        # Invariante crítica (Fase 8.5-E1.2): ExecutionIntent es el techo absoluto.
+        # Si execution_intent.target_paths no está vacío, las rutas del plan inicial DEBEN ser un subconjunto.
+        # Si se viola, cancelar INMEDIATAMENTE de forma fail-closed con INTENT_SCOPE_VIOLATION
+        # SIN entrar en WAITING_FOR_APPROVAL y SIN solicitar aprobación a PendingApprovalStore.
+        ws = getattr(self, "workspace", None)
+        if execution_intent and execution_intent.target_paths:
+            intent_target_paths = frozenset(
+                safe_normalize_plan_path(p, ws) for p in execution_intent.target_paths if safe_normalize_plan_path(p, ws)
+            )
+            plan_paths = frozenset(
+                safe_normalize_plan_path(p, ws) for p in current_plan.affected_paths if safe_normalize_plan_path(p, ws)
+            )
+            excess_initial = plan_paths - intent_target_paths
+            if excess_initial:
+                current_plan.state = PlanState.CANCELLED
+                reason = "INTENT_SCOPE_VIOLATION"
+                current_plan.metadata["cancellation_reason"] = reason
+                self._emit(EventType.STATE_CHANGE, session_id, {
+                    "plan_state": current_plan.state.value,
+                    "plan_id": current_plan.plan_id,
+                    "reason": reason,
+                    "incompatible_paths": sorted(list(excess_initial)),
+                })
+                return OrchestratorResult(
+                    success=False,
+                    status=PlanState.CANCELLED,
+                    summary=f"Plan execution cancelled: initial plan exceeds ExecutionIntent target_paths ({sorted(list(excess_initial))}).",
+                    executed_plan=current_plan,
+                    step_results={},
+                    revisions_count=0,
+                    cancellation_reason=reason,
+                )
 
         # Governance Gate: Plan Approval requirement
         # Rule 1: LLM cannot approve. Any field like approved=True from LLM/planner is ignored.
@@ -333,6 +457,36 @@ class PlanDrivenOrchestrator:
                     cancellation_reason=reason,
                 )
 
+        # 2. MOMENTO DE FIJACIÓN
+        # Calcular el techo autorizado inmutable al iniciar la ejecución del plan aprobado.
+        ws = getattr(self, "workspace", None)
+        if execution_intent and execution_intent.target_paths:
+            intent_target_paths = frozenset(
+                safe_normalize_plan_path(p, ws) for p in execution_intent.target_paths if safe_normalize_plan_path(p, ws)
+            )
+            plan_paths = frozenset(
+                safe_normalize_plan_path(p, ws) for p in current_plan.affected_paths if safe_normalize_plan_path(p, ws)
+            )
+            init_auth_paths = plan_paths if plan_paths else intent_target_paths
+        else:
+            init_auth_paths = frozenset(
+                safe_normalize_plan_path(p, ws) for p in current_plan.affected_paths if safe_normalize_plan_path(p, ws)
+            )
+
+        init_mutating_tools = frozenset(
+            tool
+            for step in current_plan.steps
+            for tool in step.allowed_tools
+            if is_mutating_tool(tool)
+        )
+
+        active_scope = PlanAuthorizedScope(
+            authorized_paths=init_auth_paths,
+            authorized_mutating_tools=init_mutating_tools,
+            initial_request_id=current_plan.metadata.get("approval_request_id", ""),
+            plan_id=current_plan.plan_id,
+        )
+
         current_plan.state = PlanState.RUNNING
         self._emit(EventType.STATE_CHANGE, session_id, {
             "plan_state": current_plan.state.value,
@@ -389,33 +543,28 @@ class PlanDrivenOrchestrator:
 
                     # Trigger replan for execution failure if budget remains
                     if revisions_count < self.max_plan_revisions:
-                        current_plan.state = PlanState.REPLANNING
-                        self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
                         evidence = f"Step '{current_step.id}' execution failed: {current_step.last_error}"
-                        try:
-                            revised = self.planner.replan(
-                                previous_plan=current_plan,
-                                failed_step=current_step,
-                                evidence=evidence,
-                                reason=current_step.last_error,
-                            )
-                            self._merge_completed_steps(current_plan, revised)
-                            self.validator.validate(revised)
-                            current_plan = revised
-                            current_plan.state = PlanState.RUNNING
-                            self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
-                            revisions_count += 1
-                        except Exception as replan_err:
-                            current_plan.state = PlanState.FAILED
-                            current_plan.metadata["replan_error"] = str(replan_err)
-                            self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
+                        reason = current_step.last_error or f"Step '{current_step.id}' execution failed"
+                        revised_plan, new_scope, can_continue = self._handle_replan(
+                            current_plan=current_plan,
+                            failed_step=current_step,
+                            evidence=evidence,
+                            reason=reason,
+                            session_id=session_id,
+                            execution_intent=execution_intent,
+                            active_scope=active_scope,
+                        )
+                        current_plan = revised_plan
+                        active_scope = new_scope
+                        revisions_count += 1
+                        if not can_continue:
                             break
+                        continue
                     else:
                         current_plan.state = PlanState.FAILED
                         current_plan.metadata["failure_reason"] = "MAX_REVISIONS_EXCEEDED"
                         self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
                         break
-                    continue
 
             # 2. VERIFY via VerificationEngine
             project = Project(name="ADA Workspace", workspace=str(self.workspace))
@@ -450,10 +599,8 @@ class PlanDrivenOrchestrator:
                 self._emit(EventType.VERIFICATION_FAIL, session_id, {"step_id": current_step.id, "summary": v_res.summary})
                 self._update_blocked_steps(current_plan)
 
-
                 # 3. REPLAN if verification failed and budget remains
                 if revisions_count < self.max_plan_revisions:
-                    current_plan.state = PlanState.REPLANNING
                     failed_details = [
                         f" - [{chk.name}] FAILED: {chk.details}"
                         for chk in v_res.checks if not chk.passed
@@ -466,34 +613,24 @@ class PlanDrivenOrchestrator:
                     )
                     reason = f"Verification check failed: {v_res.summary}"
 
-                    try:
-                        revised = self.planner.replan(
-                            previous_plan=current_plan,
-                            failed_step=current_step,
-                            evidence=evidence,
-                            reason=reason,
-                        )
-                        self._merge_completed_steps(current_plan, revised)
-                        if execution_intent:
-                            revised.execution_intent = execution_intent
-                            revised.metadata["execution_intent"] = execution_intent.to_dict()
-                            if execution_intent.read_only or not execution_intent.mutation_allowed:
-                                mutating_tools = {"apply_patch", "write_file", "create_file", "delete_file", "unlink"}
-                                for step in revised.steps:
-                                    step.allowed_tools = [t for t in step.allowed_tools if t not in mutating_tools]
-                                    if not step.allowed_tools:
-                                        step.allowed_tools = ["read_files", "search"]
-                        self.validator.validate(revised)
-                        current_plan = revised
-                        current_plan.state = PlanState.RUNNING
-                        revisions_count += 1
-                    except Exception as replan_err:
-                        current_plan.state = PlanState.FAILED
-                        current_plan.metadata["replan_error"] = str(replan_err)
+                    revised_plan, new_scope, can_continue = self._handle_replan(
+                        current_plan=current_plan,
+                        failed_step=current_step,
+                        evidence=evidence,
+                        reason=reason,
+                        session_id=session_id,
+                        execution_intent=execution_intent,
+                        active_scope=active_scope,
+                    )
+                    current_plan = revised_plan
+                    active_scope = new_scope
+                    revisions_count += 1
+                    if not can_continue:
                         break
                 else:
                     current_plan.state = PlanState.FAILED
                     current_plan.metadata["failure_reason"] = "MAX_REVISIONS_EXCEEDED"
+                    self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
                     break
 
         success = (current_plan.state == PlanState.COMPLETED)
@@ -506,6 +643,7 @@ class PlanDrivenOrchestrator:
             executed_plan=current_plan,
             step_results=step_results,
             revisions_count=revisions_count,
+            cancellation_reason=current_plan.metadata.get("cancellation_reason"),
         )
 
     def _merge_completed_steps(self, previous_plan: StructuredPlan, revised_plan: StructuredPlan) -> None:
@@ -518,3 +656,269 @@ class PlanDrivenOrchestrator:
                 existing.result = comp_step.result
             else:
                 revised_plan.steps.insert(0, comp_step)
+
+    def _check_scope_containment(
+        self, candidate_plan: StructuredPlan, authorized_scope: PlanAuthorizedScope
+    ) -> Tuple[bool, Set[str], Set[str]]:
+        """
+        Deterministic check verifying candidate_plan stays strictly within authorized_scope.
+        Returns (is_contained, excess_paths, excess_mutating_tools).
+        """
+        ws = getattr(self, "workspace", None)
+        candidate_paths: Set[str] = set()
+        for p in candidate_plan.affected_paths:
+            norm_p = safe_normalize_plan_path(p, ws)
+            if norm_p:
+                candidate_paths.add(norm_p)
+            else:
+                candidate_paths.add(str(p).strip())
+
+        candidate_scope = frozenset(candidate_paths)
+        candidate_mutating_tools = frozenset(
+            tool
+            for step in candidate_plan.steps
+            for tool in step.allowed_tools
+            if is_mutating_tool(tool)
+        )
+
+        excess_paths = candidate_scope - authorized_scope.authorized_paths
+        excess_mutating_tools = candidate_mutating_tools - authorized_scope.authorized_mutating_tools
+
+        is_contained = (len(excess_paths) == 0 and len(excess_mutating_tools) == 0)
+        return is_contained, set(excess_paths), set(excess_mutating_tools)
+
+    def _handle_replan(
+        self,
+        current_plan: StructuredPlan,
+        failed_step: PlanStep,
+        evidence: str,
+        reason: str,
+        session_id: str,
+        execution_intent: Optional[ExecutionIntent],
+        active_scope: Optional[PlanAuthorizedScope],
+    ) -> Tuple[StructuredPlan, Optional[PlanAuthorizedScope], bool]:
+        """
+        Unified replan handler enforcing Scope Authorization and ExecutionIntent bounds.
+        Returns: (revised_plan, updated_or_current_scope, can_continue)
+        """
+        current_plan.state = PlanState.REPLANNING
+        self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
+
+        try:
+            revised = self.planner.replan(
+                previous_plan=current_plan,
+                failed_step=failed_step,
+                evidence=evidence,
+                reason=reason,
+            )
+        except Exception as replan_err:
+            current_plan.state = PlanState.FAILED
+            current_plan.metadata["replan_error"] = str(replan_err)
+            self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
+            return current_plan, active_scope, False
+
+        self._merge_completed_steps(current_plan, revised)
+
+        # 9 & 10. Preserve original ExecutionIntent deterministically and enforce read-only
+        if execution_intent:
+            revised.execution_intent = execution_intent
+            revised.metadata["execution_intent"] = execution_intent.to_dict()
+            if execution_intent.read_only or not execution_intent.mutation_allowed:
+                for step in revised.steps:
+                    step.allowed_tools = [t for t in step.allowed_tools if not is_mutating_tool(t)]
+                    if not step.allowed_tools:
+                        step.allowed_tools = ["read_files", "search"]
+
+        try:
+            self.validator.validate(revised)
+        except Exception as val_err:
+            revised.state = PlanState.FAILED
+            revised.metadata["replan_error"] = f"Validation failed after replan: {val_err}"
+            self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": revised.state.value})
+            return revised, active_scope, False
+
+        ws = getattr(self, "workspace", None)
+
+        # INVARIANTE CRÍTICA (Fase 8.5-E1.2): ExecutionIntent es el techo absoluto.
+        # Si execution_intent.target_paths no está vacío, las rutas candidatas DEBEN ser un subconjunto de él.
+        # Si se viola, cancelar INMEDIATAMENTE de forma fail-closed con INTENT_SCOPE_VIOLATION
+        # SIN entrar en WAITING_FOR_APPROVAL y SIN solicitar aprobación a PendingApprovalStore.
+        if execution_intent and execution_intent.target_paths:
+            intent_bound_paths = frozenset(
+                safe_normalize_plan_path(p, ws) for p in execution_intent.target_paths if safe_normalize_plan_path(p, ws)
+            )
+            candidate_paths = frozenset(
+                safe_normalize_plan_path(p, ws) for p in revised.affected_paths if safe_normalize_plan_path(p, ws)
+            )
+            excess_over_intent = candidate_paths - intent_bound_paths
+            if excess_over_intent:
+                revised.state = PlanState.CANCELLED
+                reason_str = "INTENT_SCOPE_VIOLATION"
+                revised.metadata["cancellation_reason"] = reason_str
+                self._emit(EventType.STATE_CHANGE, session_id, {
+                    "plan_state": revised.state.value,
+                    "plan_id": revised.plan_id,
+                    "reason": reason_str,
+                    "excess_over_intent": sorted(list(excess_over_intent)),
+                })
+                return revised, active_scope, False
+
+        # 4 & 5. Scope Containment Check
+        if active_scope is not None:
+            is_contained, excess_paths, excess_mutating_tools = self._check_scope_containment(
+                revised, active_scope
+            )
+        else:
+            is_contained = False
+            excess_paths = set(safe_normalize_plan_path(p, ws) or str(p).strip() for p in revised.affected_paths if p)
+            excess_mutating_tools = set(
+                t for s in revised.steps for t in s.allowed_tools if is_mutating_tool(t)
+            )
+
+        if is_contained:
+            # Replan within scope -> Continúa en RUNNING sin nueva aprobación
+            revised.state = PlanState.RUNNING
+            self._emit(EventType.STATE_CHANGE, session_id, {
+                "plan_state": revised.state.value,
+                "plan_id": revised.plan_id,
+            })
+            return revised, active_scope, True
+
+        # 6. Replan fuera de scope -> WAITING_FOR_APPROVAL
+        revised.state = PlanState.WAITING_FOR_APPROVAL
+        self._emit(EventType.STATE_CHANGE, session_id, {
+            "plan_state": revised.state.value,
+            "plan_id": revised.plan_id,
+            "reason": "SCOPE_EXPANSION_REQUESTED",
+            "excess_paths": sorted(list(excess_paths)),
+            "excess_mutating_tools": sorted(list(excess_mutating_tools)),
+        })
+
+        if not self.pending_approval_store:
+            revised.state = PlanState.CANCELLED
+            reason_str = "APPROVAL_STORE_UNAVAILABLE"
+            revised.metadata["cancellation_reason"] = reason_str
+            self._emit(EventType.STATE_CHANGE, session_id, {
+                "plan_state": revised.state.value,
+                "plan_id": revised.plan_id,
+                "reason": reason_str,
+            })
+            return revised, active_scope, False
+
+        # Request new approval with NEW request_id
+        target_paths = list(revised.affected_paths)
+        steps_summary = [
+            {
+                "id": step.id,
+                "objective": step.objective,
+                "allowed_tools": list(step.allowed_tools),
+                "affected_paths": list(getattr(step, "affected_paths", [])),
+            }
+            for step in revised.steps
+        ]
+
+        approval_res = self.pending_approval_store.request_plan_approval(
+            plan_id=revised.plan_id,
+            goal=revised.goal,
+            target_paths=target_paths,
+            steps_summary=steps_summary,
+            session_id=session_id,
+        )
+
+        new_req_id = getattr(approval_res, "request_id", None)
+        if new_req_id:
+            revised.metadata["approval_request_id"] = new_req_id
+
+        # 12. Strict Identity Verification
+        res_plan_id = getattr(approval_res, "plan_id", None)
+        res_session_id = getattr(approval_res, "session_id", None)
+        res_approved = getattr(approval_res, "approved", False) if hasattr(approval_res, "approved") else bool(approval_res)
+        res_state = getattr(approval_res, "state", None)
+
+        if not new_req_id or res_plan_id != revised.plan_id or res_session_id != session_id:
+            revised.state = PlanState.CANCELLED
+            reason_str = "APPROVAL_IDENTITY_MISMATCH"
+            revised.metadata["cancellation_reason"] = reason_str
+            self._emit(EventType.STATE_CHANGE, session_id, {
+                "plan_state": revised.state.value,
+                "plan_id": revised.plan_id,
+                "reason": reason_str,
+            })
+            return revised, active_scope, False
+
+        if not res_approved:
+            revised.state = PlanState.CANCELLED
+            if res_state == ApprovalState.REJECTED or getattr(res_state, "value", "") == "REJECTED":
+                reason_str = "PLAN_APPROVAL_REJECTED"
+            elif res_state == ApprovalState.EXPIRED or getattr(res_state, "value", "") == "EXPIRED":
+                reason_str = "PLAN_APPROVAL_EXPIRED"
+            else:
+                reason_str = "PLAN_APPROVAL_NOT_GRANTED"
+
+            revised.metadata["cancellation_reason"] = reason_str
+            self._emit(EventType.STATE_CHANGE, session_id, {
+                "plan_state": revised.state.value,
+                "plan_id": revised.plan_id,
+                "reason": reason_str,
+            })
+            return revised, active_scope, False
+
+        # 7. Nueva Aprobación: El nuevo scope aprobado pasa a ser el nuevo techo AUTORIZADO
+        new_auth_paths = frozenset(
+            safe_normalize_plan_path(p, ws) for p in revised.affected_paths if safe_normalize_plan_path(p, ws)
+        )
+        new_mutating_tools = frozenset(
+            tool
+            for step in revised.steps
+            for tool in step.allowed_tools
+            if is_mutating_tool(tool)
+        )
+
+        # INVARIANTE CRÍTICA (Fase 8.5-E1.1): ExecutionIntent es el techo absoluto.
+        # Si execution_intent.target_paths != (), PlanAuthorizedScope DEBE estar siempre contenido en él.
+        # Una aprobación humana de un PLAN posterior NO puede ampliar execution_intent.target_paths.
+        if execution_intent and execution_intent.target_paths:
+            intent_bound_paths = frozenset(
+                safe_normalize_plan_path(p, ws) for p in execution_intent.target_paths if safe_normalize_plan_path(p, ws)
+            )
+            excess_over_intent = new_auth_paths - intent_bound_paths
+            if excess_over_intent:
+                # La expansión es incompatible con ExecutionIntent. Fail closed.
+                revised.state = PlanState.CANCELLED
+                reason_str = "INTENT_SCOPE_VIOLATION"
+                revised.metadata["cancellation_reason"] = reason_str
+                self._emit(EventType.STATE_CHANGE, session_id, {
+                    "plan_state": revised.state.value,
+                    "plan_id": revised.plan_id,
+                    "reason": reason_str,
+                    "excess_over_intent": sorted(list(excess_over_intent)),
+                })
+                return revised, active_scope, False
+
+        # Si execution_intent.read_only == True, ninguna aprobación puede autorizar herramientas mutantes
+        if execution_intent and execution_intent.read_only and new_mutating_tools:
+            revised.state = PlanState.CANCELLED
+            reason_str = "INTENT_READ_ONLY_VIOLATION"
+            revised.metadata["cancellation_reason"] = reason_str
+            self._emit(EventType.STATE_CHANGE, session_id, {
+                "plan_state": revised.state.value,
+                "plan_id": revised.plan_id,
+                "reason": reason_str,
+                "excess_mutating_tools": sorted(list(new_mutating_tools)),
+            })
+            return revised, active_scope, False
+
+        updated_scope = PlanAuthorizedScope(
+            authorized_paths=new_auth_paths,
+            authorized_mutating_tools=new_mutating_tools,
+            initial_request_id=new_req_id,
+            plan_id=revised.plan_id,
+        )
+
+        revised.state = PlanState.RUNNING
+        self._emit(EventType.STATE_CHANGE, session_id, {
+            "plan_state": revised.state.value,
+            "plan_id": revised.plan_id,
+            "reason": "PLAN_APPROVAL_GRANTED",
+        })
+        return revised, updated_scope, True

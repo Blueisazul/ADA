@@ -17,6 +17,7 @@ from ada.planning.models import (
     PlanAuthorizedScope,
 )
 from ada.planning.planner import QwenPlanner
+from ada.checkpoint.git_backend import compute_sha256
 from ada.planning.policy import ExecutionIntent
 from ada.planning.validator import PlanValidator
 from ada.security.policy import PathTraversalError, WorkspaceViolationError
@@ -25,7 +26,10 @@ from ada.verification.engine import (
     VerificationEngine,
     VerificationSpec,
     VerificationResult,
+    BaseVerificationCheck,
     FileExistsCheck,
+    FileModifiedCheck,
+    PythonSyntaxCheck,
 )
 
 MUTATING_TOOLS: FrozenSet[str] = frozenset({
@@ -236,18 +240,97 @@ class PlanDrivenOrchestrator:
                         failed_or_blocked_ids.add(step.id)
                         changed = True
 
+    def _capture_step_baseline(self, step: PlanStep) -> Dict[str, Dict[str, Any]]:
+        """
+        Captures the pre-execution baseline state (existed_before, pre_hash)
+        for every affected_path in the given step strictly before AgentLoop runs.
+        """
+        baseline: Dict[str, Dict[str, Any]] = {}
+        for raw_p in step.affected_paths:
+            if not raw_p:
+                continue
+            clean_rel = str(raw_p).strip().replace("\\", "/")
+            try:
+                target = (self.workspace / clean_rel).resolve()
+                existed = target.exists() and target.is_file()
+                h = compute_sha256(target) if existed else None
+            except Exception:
+                existed = False
+                h = None
+            entry = {
+                "existed_before": existed,
+                "pre_hash": h,
+            }
+            baseline[clean_rel] = entry
+            baseline[str(raw_p)] = entry
+        return baseline
+
     def _build_step_verification_spec(
         self,
         step: PlanStep,
         verification_specs: Optional[Dict[str, VerificationSpec]],
+        step_baseline: Optional[Dict[str, Dict[str, Any]]] = None,
+        checkpoint_id: Optional[str] = None,
     ) -> VerificationSpec:
-        """Resolves the VerificationSpec for a given step."""
+        """Resolves the VerificationSpec for a given step using deterministic checks."""
+        # A. If explicit VerificationSpec exists for this step.id: return it directly
         if verification_specs and step.id in verification_specs:
             return verification_specs[step.id]
-        if step.affected_paths:
-            checks = [FileExistsCheck(p) for p in step.affected_paths if p]
-            return VerificationSpec(checks)
-        return VerificationSpec([])
+
+        # B. If no explicit spec and no affected_paths: return empty spec
+        if not step.affected_paths:
+            return VerificationSpec([])
+
+        # C. If no explicit spec and there are affected_paths: build deterministic checks
+        manifest = None
+        if self.checkpoint_manager and checkpoint_id:
+            manifest = self.checkpoint_manager.checkpoints.get(checkpoint_id)
+
+        checks: List[BaseVerificationCheck] = []
+        baseline_map = step_baseline or {}
+
+        for raw_p in step.affected_paths:
+            if not raw_p:
+                continue
+            clean_rel = str(raw_p).strip().replace("\\", "/")
+
+            # Prioritize checkpoint record if present for this step
+            rec = None
+            if manifest and manifest.records:
+                rec = manifest.records.get(clean_rel) or manifest.records.get(str(raw_p))
+
+            if rec is not None:
+                existed_before = rec.existed_before
+                pre_hash = rec.pre_ada_hash
+            elif clean_rel in baseline_map:
+                existed_before = baseline_map[clean_rel]["existed_before"]
+                pre_hash = baseline_map[clean_rel]["pre_hash"]
+            elif str(raw_p) in baseline_map:
+                existed_before = baseline_map[str(raw_p)]["existed_before"]
+                pre_hash = baseline_map[str(raw_p)]["pre_hash"]
+            else:
+                target = (self.workspace / clean_rel).resolve()
+                try:
+                    existed_before = target.exists() and target.is_file()
+                    pre_hash = compute_sha256(target) if existed_before else None
+                except Exception:
+                    existed_before = False
+                    pre_hash = None
+
+            # 1. FileModifiedCheck for every affected path
+            checks.append(
+                FileModifiedCheck(
+                    relative_path=clean_rel,
+                    pre_hash=pre_hash,
+                    existed_before=existed_before,
+                )
+            )
+
+            # 2. PythonSyntaxCheck for Python files
+            if clean_rel.lower().endswith(".py"):
+                checks.append(PythonSyntaxCheck(relative_path=clean_rel))
+
+        return VerificationSpec(checks)
 
     def run_planned_task(
         self,
@@ -522,6 +605,9 @@ class PlanDrivenOrchestrator:
                 if cp_res.success:
                     checkpoint_id = cp_res.checkpoint_id
 
+            # Capture step baseline for affected_paths strictly BEFORE AgentLoop runs
+            step_baseline = self._capture_step_baseline(current_step)
+
             # 1. EXECUTE via AgentLoop
             agent_output = self.agent_loop.run(current_step.objective, state=state)
 
@@ -574,7 +660,12 @@ class PlanDrivenOrchestrator:
                 title=current_step.objective,
                 description=", ".join(current_step.verification_criteria),
             )
-            step_vspec = self._build_step_verification_spec(current_step, verification_specs)
+            step_vspec = self._build_step_verification_spec(
+                current_step,
+                verification_specs,
+                step_baseline=step_baseline,
+                checkpoint_id=checkpoint_id,
+            )
             v_res = self.verification_engine.verify(project=project, task=task, spec=step_vspec)
 
             step_results[current_step.id] = StepExecutionResult(

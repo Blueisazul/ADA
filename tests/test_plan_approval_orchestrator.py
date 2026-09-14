@@ -81,16 +81,26 @@ class DummyReadOnlyTool(BaseTool):
 
 
 class MockAgentLoop:
-    def __init__(self, mutating_tool: Optional[DummyMutatingTool] = None) -> None:
+    def __init__(
+        self,
+        mutating_tool: Optional[DummyMutatingTool] = None,
+        checkpoint_manager: Optional[Any] = None,
+    ) -> None:
         self.executed_objectives: List[str] = []
         self.mutating_tool = mutating_tool
+        self.checkpoint_manager = checkpoint_manager
         self.dispatcher = None
         self._active_state = None
 
     def run(self, user_message: str, state: Any = None) -> str:
         self.executed_objectives.append(user_message)
         if self.mutating_tool and "analiza" not in user_message.lower():
-            self.mutating_tool.execute(ToolRequest(name="apply_patch", arguments={}))
+            if self.checkpoint_manager and self.checkpoint_manager.active_checkpoint_id:
+                self.checkpoint_manager.prepare_mutation(
+                    self.checkpoint_manager.active_checkpoint_id,
+                    "calculator.py",
+                )
+            self.mutating_tool.execute(ToolRequest(name=self.mutating_tool.name, arguments={}))
         return f"Executed: {user_message}"
 
 
@@ -115,7 +125,7 @@ class TestPlanApprovalOrchestrator(unittest.TestCase):
         self.store = PendingApprovalStore(event_stream=self.event_stream, default_timeout=5.0)
         self.checkpoint_manager = CheckpointManager(self.workspace, event_stream=self.event_stream)
         self.verifier = VerificationEngine(self.workspace)
-        self.agent_loop = MockAgentLoop(mutating_tool=self.mutating_tool)
+        self.agent_loop = MockAgentLoop(mutating_tool=self.mutating_tool, checkpoint_manager=self.checkpoint_manager)
 
         self.planner = MagicMock()
 
@@ -376,7 +386,7 @@ class TestPlanApprovalOrchestrator(unittest.TestCase):
             id="step_1",
             objective="Analiza subtract",
             allowed_tools=["read_files"],
-            affected_paths=["calculator.py"],
+            affected_paths=[],
             verification_criteria=["calculator.py exists"],
         )
         plan = StructuredPlan.create(goal="Propose subtract", steps=[step])
@@ -634,7 +644,7 @@ class _BaseScopeAuthorizationTestCase(unittest.TestCase):
         self.store = PendingApprovalStore(event_stream=self.event_stream, default_timeout=5.0)
         self.checkpoint_manager = CheckpointManager(self.workspace, event_stream=self.event_stream)
         self.verifier = VerificationEngine(self.workspace)
-        self.agent_loop = MockAgentLoop(mutating_tool=self.write_tool)
+        self.agent_loop = MockAgentLoop(mutating_tool=self.write_tool, checkpoint_manager=self.checkpoint_manager)
 
         self.planner = MagicMock()
 
@@ -1123,6 +1133,12 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
                 if state:
                     state.termination = None
                 self.agent_loop._active_state = None
+                if self.checkpoint_manager and self.checkpoint_manager.active_checkpoint_id:
+                    self.checkpoint_manager.prepare_mutation(
+                        self.checkpoint_manager.active_checkpoint_id,
+                        "calculator.py",
+                    )
+                self.write_tool.execute(ToolRequest(name="write_file", arguments={}))
             return "ok"
 
         self.agent_loop.run = MagicMock(side_effect=run_side_effect)

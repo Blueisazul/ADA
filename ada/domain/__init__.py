@@ -1,11 +1,21 @@
 """
-ADA 0.4 Canonical Domain Package
-Contains core domain entities: Task, TaskTree, SessionState.
+ADA 0.4 / 0.5 Canonical Domain Package
+Contains core domain entities: Task, TaskTree, SessionState, ExecutionIntent, Plan.
 """
 
 from ada.domain.task import Task, TaskPriority, TaskStatus
 from ada.domain.task_tree import TaskTree
 from ada.domain.session import SessionState
+from ada.domain.intent import ExecutionIntent, IntentMode
+from ada.domain.plan import (
+    Plan,
+    StructuredPlan,
+    PlanStep,
+    PlanState,
+    PlanStepState,
+    PlanRevision,
+    PlanAuthorizedScope,
+)
 
 __all__ = [
     "Task",
@@ -13,4 +23,13 @@ __all__ = [
     "TaskPriority",
     "TaskTree",
     "SessionState",
+    "ExecutionIntent",
+    "IntentMode",
+    "Plan",
+    "StructuredPlan",
+    "PlanStep",
+    "PlanState",
+    "PlanStepState",
+    "PlanRevision",
+    "PlanAuthorizedScope",
 ]

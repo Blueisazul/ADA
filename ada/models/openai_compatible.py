@@ -1,28 +1,81 @@
-from typing import Any
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 
 from ada.models.base import ModelResponse, ToolCall
+from ada.models.capabilities import ModelCapabilities
+from ada.models.exceptions import (
+    ModelAuthenticationError,
+    ModelContextExceededError,
+    ModelError,
+    ModelOutputError,
+    ModelTimeoutError,
+    ModelUnavailableError,
+)
 
 
-class ProviderConnectionError(RuntimeError):
+class ProviderConnectionError(ModelUnavailableError, RuntimeError):
+    """Raised when communication with an inference provider fails."""
+    pass
+
+
+class ProviderTimeoutError(ModelTimeoutError, ProviderConnectionError):
+    """Raised when an inference call times out."""
     pass
 
 
 class OpenAICompatibleProvider:
-    def __init__(self, model: str, api_key: str | None, base_url: str | None = None, timeout: float = 60.0) -> None:
+    """
+    Standard HTTP/REST provider adapter for any OpenAI-compatible API.
+    Does not assume capabilities; reports tri-state capabilities unless explicitly supplied.
+    """
+
+    def __init__(
+        self,
+        model: str,
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+        timeout: float = 60.0,
+        capabilities: Optional[ModelCapabilities] = None,
+    ) -> None:
         self.model = model
         self.base_url = base_url
         self.api_key = api_key
         self.timeout = timeout
+        self.capabilities = capabilities or ModelCapabilities()
         self.client = OpenAI(api_key=api_key or "local", base_url=base_url, timeout=timeout)
 
-    def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> ModelResponse:
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        response_format: dict[str, Any] | None = None,
+    ) -> ModelResponse:
         kwargs: dict[str, Any] = {"model": self.model, "messages": messages}
         if tools:
             kwargs["tools"] = _format_tools_for_openai(tools)
             kwargs["tool_choice"] = "auto"
-        response = self.client.chat.completions.create(**kwargs)
+        if response_format:
+            kwargs["response_format"] = response_format
+
+        try:
+            response = self.client.chat.completions.create(**kwargs)
+        except APITimeoutError as error:
+            raise ProviderTimeoutError(f"Model provider timed out after {self.timeout}s: {error}") from error
+        except APIConnectionError as error:
+            raise ProviderConnectionError(f"Could not connect to model provider at {self.base_url or 'endpoint'}: {error}") from error
+        except APIStatusError as error:
+            if error.status_code in (401, 403):
+                raise ModelAuthenticationError(f"Provider authentication failed (HTTP {error.status_code}): {error}") from error
+            if error.status_code == 400 and "context" in str(error).lower():
+                raise ModelContextExceededError(f"Context limit exceeded for model '{self.model}': {error}") from error
+            raise ProviderConnectionError(f"Model provider returned HTTP {error.status_code}: {error}") from error
+
+        if not response.choices:
+            raise ModelOutputError(f"Model provider returned empty choices for model '{self.model}'")
+
         message = response.choices[0].message
         calls = tuple(
             ToolCall(
@@ -53,6 +106,7 @@ class OpenAICompatibleProvider:
         )
 
     def generate(self, prompt: str) -> str:
+        """Legacy text-only convenience method."""
         res = self.complete(messages=[{"role": "user", "content": prompt}], tools=[])
         return res.text
 

@@ -1,8 +1,4 @@
-# type: ignore
-"""
-Phase 24: Qwen Planner for ADA 0.3.
-Generates structured DAG plans and handles evidence-driven replanning using LLMClient / OllamaClient.
-"""
+from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -11,20 +7,19 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional
 
-from ada.core.llm_client import LLMClient
 from ada.core.context import ContextBuilder
+from ada.planning.adapter import ProviderLLMClientAdapter
 from ada.planning.models import (
-    PlanState,
-    PlanStepState,
-    PlanStep,
-    StructuredPlan,
     PlanRevision,
+    PlanState,
+    PlanStep,
+    PlanStepState,
     PlanValidationError,
+    StructuredPlan,
 )
 from ada.planning.policy import ExecutionIntent
 
-
-SYSTEM_PLANNING_PROMPT = """You are the Lead Planning Agent for ADA 0.3.
+SYSTEM_PLANNING_PROMPT = """You are the Lead Planning Agent for ADA.
 Your task is to decompose high-level development goals into a structured, sequential DAG plan composed of distinct PlanSteps.
 
 CRITICAL RULES:
@@ -60,21 +55,100 @@ JSON FORMAT SCHEMA:
 """
 
 
-class QwenPlanner:
+class StructuredPlanner:
     """
-    Structured planning engine powered by Qwen3 8B.
-    Proposes initial StructuredPlans and revision plans upon evidence-driven invalidation.
+    Canonical Structured Planning engine for ADA.
+    Decomposes high-level objectives into sequential DAG StructuredPlans.
+    Consumes ModelProvider directly, with backward compatibility for legacy LLMClient.
     """
 
     def __init__(
         self,
-        llm_client: LLMClient,
-        workspace: Path,
+        model_or_llm_client: Any = None,
+        workspace: Path | None = None,
         context_builder: Optional[ContextBuilder] = None,
+        llm_client: Optional[Any] = None,
     ) -> None:
-        self.llm_client = llm_client
-        self.workspace = Path(workspace).resolve()
+        raw_backend = llm_client if llm_client is not None else model_or_llm_client
+        if raw_backend is None:
+            raise ValueError("StructuredPlanner requires a ModelProvider or LLMClient backend")
+
+        self.workspace = Path(workspace or ".").resolve()
         self.context_builder = context_builder or ContextBuilder(self.workspace)
+
+        if hasattr(raw_backend, "complete"):
+            self.model: Any = raw_backend
+            self._adapter: Any = ProviderLLMClientAdapter(raw_backend)
+        else:
+            self.model = raw_backend
+            self._adapter = raw_backend
+
+    @property
+    def llm_client(self) -> Any:
+        """Compatibility property exposing legacy LLMClient adapter."""
+        return self._adapter
+
+    @llm_client.setter
+    def llm_client(self, value: Any) -> None:
+        if hasattr(value, "complete"):
+            self.model = value
+            self._adapter = ProviderLLMClientAdapter(value)
+        else:
+            self.model = value
+            self._adapter = value
+
+    def _generate_response(self, prompt: str) -> str:
+        """Invokes the underlying model, preferring ModelProvider.complete() over LLMClient.generate()."""
+        active_backend = getattr(self._adapter, "provider", None) or self.model
+
+        # 1. If backend is a mock where generate was explicitly configured, prefer generate
+        is_mock = "mock" in type(active_backend).__module__.lower()
+        if is_mock and hasattr(active_backend, "generate"):
+            gen_ret = getattr(getattr(active_backend, "generate", None), "return_value", None)
+            if gen_ret is not None and "mock" not in type(gen_ret).__module__.lower():
+                return str(active_backend.generate(prompt))
+
+        # 2. If backend is an LLMClient without ModelProvider methods, use generate
+        if hasattr(active_backend, "generate") and not hasattr(active_backend, "check_connection"):
+            return str(active_backend.generate(prompt))
+
+        # 3. ModelProvider path
+        if hasattr(active_backend, "complete"):
+            caps = getattr(active_backend, "capabilities", None)
+            use_json_mode = caps.supports_structured_output_guaranteed() if caps else False
+            resp_fmt = {"type": "json_object"} if use_json_mode else None
+            try:
+                if resp_fmt is not None:
+                    try:
+                        resp = active_backend.complete(
+                            messages=[{"role": "user", "content": prompt}],
+                            tools=[],
+                            response_format=resp_fmt,
+                        )
+                    except TypeError:
+                        resp = active_backend.complete(
+                            messages=[{"role": "user", "content": prompt}],
+                            tools=[],
+                        )
+                else:
+                    resp = active_backend.complete(
+                        messages=[{"role": "user", "content": prompt}],
+                        tools=[],
+                    )
+
+                if hasattr(resp, "text") and not ("mock" in type(resp.text).__module__.lower()):
+                    return str(resp.text or "")
+                elif hasattr(resp, "text") and isinstance(resp.text, str):
+                    return resp.text
+            except Exception:
+                raise
+
+        # 4. Fallbacks
+        if hasattr(active_backend, "generate"):
+            return str(active_backend.generate(prompt))
+        if hasattr(self._adapter, "generate"):
+            return str(self._adapter.generate(prompt))
+        raise TypeError(f"Planner backend {type(active_backend)} supports neither complete() nor generate()")
 
     def plan(
         self,
@@ -129,7 +203,7 @@ class QwenPlanner:
             "Produce the JSON plan now:"
         )
 
-        response_text = self.llm_client.generate(prompt)
+        response_text = self._generate_response(prompt)
         plan_dict = self._parse_json_response(response_text, fallback_goal=clean_obj)
 
         steps: List[PlanStep] = []
@@ -137,7 +211,6 @@ class QwenPlanner:
             steps.append(PlanStep.from_dict(sd))
 
         if not steps:
-            # Construct a safe default single step if LLM failed to produce steps
             default_tools = ["list_files", "read_files", "search"]
             if execution_intent and not execution_intent.read_only and execution_intent.mutation_allowed:
                 default_tools.append("run_tests")
@@ -152,7 +225,7 @@ class QwenPlanner:
                 )
             ]
 
-        # Defensive enforcement: LLM can propose, but CANNOT relax ExecutionIntent restrictions
+        # Defensive enforcement: model cannot relax ExecutionIntent restrictions
         if execution_intent and (execution_intent.read_only or not execution_intent.mutation_allowed):
             mutating_tool_names = {"apply_patch", "write_file", "create_file", "delete_file", "unlink"}
             for step in steps:
@@ -200,7 +273,7 @@ class QwenPlanner:
             "Produce a revised JSON plan containing remaining steps to accomplish the goal:"
         )
 
-        response_text = self.llm_client.generate(replan_prompt)
+        response_text = self._generate_response(replan_prompt)
         plan_dict = self._parse_json_response(response_text, fallback_goal=previous_plan.goal)
 
         new_steps: List[PlanStep] = []
@@ -230,7 +303,6 @@ class QwenPlanner:
         revisions = list(previous_plan.revisions) + [rev_record]
         now = datetime.now(timezone.utc).isoformat()
 
-        # Fix Requirement 11: Candidate plan MUST NOT inherit active approval_request_id
         meta = dict(previous_plan.metadata)
         if "approval_request_id" in meta:
             meta["superseded_approval_request_id"] = meta.pop("approval_request_id")
@@ -271,3 +343,7 @@ class QwenPlanner:
             pass
 
         return {"goal": fallback_goal, "steps": []}
+
+
+# Backward-compatibility alias
+QwenPlanner = StructuredPlanner

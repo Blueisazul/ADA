@@ -1,6 +1,6 @@
 # type: ignore
 """
-Phase 24: Intelligent Planning package for ADA 0.3.
+Intelligent Planning package for ADA.
 Provides structured, validated, executable, auditable, and recoverable planning primitives.
 """
 
@@ -14,7 +14,7 @@ from ada.planning.models import (
     PlanExecutionError,
 )
 from ada.planning.validator import PlanValidator
-from ada.planning.planner import QwenPlanner
+from ada.planning.planner import StructuredPlanner, QwenPlanner
 from ada.planning.executor import PlanExecutor
 
 __all__ = [
@@ -26,6 +26,7 @@ __all__ = [
     "PlanValidationError",
     "PlanExecutionError",
     "PlanValidator",
+    "StructuredPlanner",
     "QwenPlanner",
     "PlanExecutor",
 ]

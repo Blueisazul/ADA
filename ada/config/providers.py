@@ -1,6 +1,9 @@
-import json
+from __future__ import annotations
+
 from dataclasses import asdict, dataclass
+import json
 from pathlib import Path
+from typing import Any, Dict, Optional
 
 
 @dataclass(frozen=True)
@@ -8,8 +11,9 @@ class ProviderProfile:
     name: str
     provider: str
     model: str
-    base_url: str | None = None
-    api_key_env: str | None = None
+    base_url: Optional[str] = None
+    api_key_env: Optional[str] = None
+    capabilities: Optional[Dict[str, Any]] = None
 
 
 class ProviderConfigStore:
@@ -27,10 +31,10 @@ class ProviderConfigStore:
             payload[name] = values
         self.path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
-    def get(self, name: str) -> ProviderProfile | None:
+    def get(self, name: str) -> Optional[ProviderProfile]:
         return self.list().get(name)
 
-    def list(self) -> dict[str, ProviderProfile]:
+    def list(self) -> Dict[str, ProviderProfile]:
         if not self.path.exists():
             return {}
         data = json.loads(self.path.read_text(encoding="utf-8"))

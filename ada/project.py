@@ -1,3 +1,4 @@
+
 """
 Compatibility façade: canonical Project models are defined in ada.domain.project.
 Re-exports canonical models for project import paths.

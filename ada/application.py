@@ -10,7 +10,7 @@ from ada.models.registry import create_provider
 from ada.models.router import ModelRouter
 from ada.orchestrator import PlanDrivenOrchestrator
 from ada.planning.adapter import ProviderLLMClientAdapter
-from ada.planning.planner import QwenPlanner
+from ada.planning.planner import QwenPlanner, StructuredPlanner
 from ada.planning.validator import PlanValidator
 from ada.security.capabilities import Capability
 from ada.security.path_policy import resolve_workspace
@@ -110,10 +110,16 @@ def _build_base_components(
         checkpoint_manager=cp_mgr,
         policy_engine=policy_engine,
     )
-    if config.router_mode:
-        local_p = create_provider("ollama-local", config.local_model, api_key, config.base_url, config.model_timeout)
-        cloud_p = create_provider("ollama-cloud", config.cloud_model, api_key, config.base_url, config.model_timeout)
-        model = ModelRouter(mode=config.router_mode, local_provider=local_p, cloud_provider=cloud_p)
+    mode = config.execution_mode or config.router_mode
+    if mode:
+        local_p = create_provider(config.local_provider, config.local_model, api_key, config.base_url, config.model_timeout)
+        cloud_p = create_provider(config.cloud_provider, config.cloud_model, api_key, config.base_url, config.model_timeout)
+        model = ModelRouter(
+            mode=mode,
+            local_provider=local_p,
+            cloud_provider=cloud_p,
+            allow_cloud_fallback=config.allow_cloud_fallback,
+        )
     else:
         model = create_provider(provider, model_name, api_key, base_url, config.model_timeout)
     return model, dispatcher, workspace, config
@@ -160,8 +166,7 @@ def build_orchestrated_application(
     loop = AgentLoop(model, dispatcher, str(workspace), config.max_iterations, config.max_errors)
     if event_stream is not None:
         loop.event_stream = event_stream
-    llm_adapter = ProviderLLMClientAdapter(model)
-    planner = QwenPlanner(llm_client=llm_adapter, workspace=workspace)
+    planner = StructuredPlanner(model, workspace=workspace)
     validator = PlanValidator()
     verifier = VerificationEngine(workspace)
     orchestrator = PlanDrivenOrchestrator(

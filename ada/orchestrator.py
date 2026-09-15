@@ -16,7 +16,7 @@ from ada.planning.models import (
     StructuredPlan,
     PlanAuthorizedScope,
 )
-from ada.planning.planner import QwenPlanner
+from ada.planning.planner import QwenPlanner, StructuredPlanner
 from ada.checkpoint.git_backend import compute_sha256
 from ada.planning.policy import ExecutionIntent
 from ada.planning.validator import PlanValidator

@@ -1,30 +1,48 @@
+from __future__ import annotations
+
+from typing import Optional
+
 from ada.models.base import ModelProvider
+from ada.models.capabilities import ModelCapabilities
 from ada.models.lmstudio import LMStudioProvider
 from ada.models.ollama import OllamaProvider
 from ada.models.openai_compatible import OpenAICompatibleProvider
 
 
-def create_provider(provider: str, model: str, api_key: str | None = None, base_url: str | None = None, timeout: float = 60.0) -> ModelProvider:
+def create_provider(
+    provider: str,
+    model: str,
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
+    timeout: float = 60.0,
+    capabilities: Optional[ModelCapabilities] = None,
+) -> ModelProvider:
     normalized = provider.lower().replace("_", "-")
     if normalized in {"ollama", "ollama-cloud", "ollama-local"}:
         if normalized == "ollama-cloud" and not base_url:
             base_url = "https://ollama.com/v1"
         elif normalized == "ollama-local" and not base_url:
             base_url = "http://localhost:11434/v1"
-        return OllamaProvider(model, api_key, base_url, timeout)
+        return OllamaProvider(model, api_key, base_url, timeout, capabilities=capabilities)
     if normalized in {"lmstudio", "lm-studio"}:
-        return LMStudioProvider(model, api_key, base_url, timeout)
+        return LMStudioProvider(model, api_key, base_url, timeout, capabilities=capabilities)
     if normalized in {"openai", "openai-compatible", "openrouter", "gemini"}:
-        return OpenAICompatibleProvider(model, api_key, base_url, timeout)
+        return OpenAICompatibleProvider(model, api_key, base_url, timeout, capabilities=capabilities)
     if normalized in {"test-mock", "mock"}:
         import os
         from ada.models.base import ModelResponse, ToolCall
 
         class TestMockProvider:
-            def __init__(self, model_name: str) -> None:
+            def __init__(self, model_name: str, caps: Optional[ModelCapabilities] = None) -> None:
                 self.model = model_name
+                self.capabilities = caps or ModelCapabilities(tool_calling=True, structured_output=True)
 
-            def complete(self, messages: list[dict], tools: list[dict] = None) -> ModelResponse:
+            def complete(
+                self,
+                messages: list[dict],
+                tools: list[dict] = None,
+                response_format: dict = None,
+            ) -> ModelResponse:
                 last_msg = messages[-1] if messages else {}
                 if last_msg.get("role") == "tool":
                     content = str(last_msg.get("content", ""))
@@ -49,5 +67,5 @@ def create_provider(provider: str, model: str, api_key: str | None = None, base_
             def check_connection(self) -> None:
                 pass
 
-        return TestMockProvider(model)
+        return TestMockProvider(model, capabilities)
     raise ValueError(f"Unsupported ADA provider: {provider}")

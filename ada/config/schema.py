@@ -1,16 +1,23 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 
 @dataclass(frozen=True)
 class AppConfig:
     provider: str = "ollama"
     model: str = "qwen3:8b"
-    api_key: str | None = None
-    base_url: str | None = None
-    router_mode: str | None = None
+    api_key: Optional[str] = None
+    base_url: Optional[str] = None
+    router_mode: Optional[str] = None
+    execution_mode: Optional[str] = None
+    local_provider: str = "ollama-local"
     local_model: str = "qwen3:8b"
+    cloud_provider: str = "ollama-cloud"
     cloud_model: str = "gpt-oss:20b"
+    allow_cloud_fallback: bool = False
     workspace: Path = Path("workspace")
     session_db: Path = Path(".ada/sessions.sqlite3")
     max_iterations: int = 12

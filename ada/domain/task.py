@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
 import uuid
 
 if TYPE_CHECKING:
-    from ada.project import Project
+    from ada.domain.project import Project
     from ada.planning.models import PlanStep
 
 

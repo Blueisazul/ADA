@@ -159,18 +159,19 @@ class SQLitePersistenceStore:
                 INSERT OR REPLACE INTO projects (project_id, name, workspace, description, status, created_at, metadata_json)
                 VALUES (?, ?, ?, ?, ?, ?, ?);
                 """, (
-                    project.project_id, project.name, project.workspace, project.description,
+                    project.project_id, project.name, str(project.workspace), project.description,
                     project.status.value, project.created_at, json.dumps(meta)
                 ))
 
                 for comp in project.components:
                     c_meta = SecretRedactor.sanitize_dict(comp.metadata)
+                    c_type = comp.component_type.value if hasattr(comp.component_type, "value") else str(comp.component_type)
                     cursor.execute("""
                     INSERT OR REPLACE INTO components (component_id, project_id, name, component_type, path, description, metadata_json)
                     VALUES (?, ?, ?, ?, ?, ?, ?);
                     """, (
-                        comp.component_id, comp.project_id, comp.name, comp.component_type,
-                        comp.path, comp.description, json.dumps(c_meta)
+                        comp.component_id, comp.project_id, comp.name, c_type,
+                        str(comp.path), comp.description, json.dumps(c_meta)
                     ))
 
                 for task in project.tasks:

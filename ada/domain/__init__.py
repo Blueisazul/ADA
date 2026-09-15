@@ -1,6 +1,6 @@
 """
 ADA 0.4 / 0.5 Canonical Domain Package
-Contains core domain entities: Task, TaskTree, SessionState, ExecutionIntent, Plan.
+Contains core domain entities: Task, TaskTree, SessionState, ExecutionIntent, Plan, Project.
 """
 
 from ada.domain.task import Task, TaskPriority, TaskStatus
@@ -15,6 +15,12 @@ from ada.domain.plan import (
     PlanStepState,
     PlanRevision,
     PlanAuthorizedScope,
+)
+from ada.domain.project import (
+    Project,
+    ProjectComponent,
+    ProjectStatus,
+    ComponentType,
 )
 
 __all__ = [
@@ -32,4 +38,8 @@ __all__ = [
     "PlanStepState",
     "PlanRevision",
     "PlanAuthorizedScope",
+    "Project",
+    "ProjectComponent",
+    "ProjectStatus",
+    "ComponentType",
 ]

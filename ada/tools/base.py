@@ -44,31 +44,54 @@ class ToolResult:
         )
 
 
-@dataclass(frozen=True)
-class ToolDefinition:
-    """Formal metadata definition of an available tool."""
-    name: str
-    description: str
-    category: ToolCategory
-    argument_schema: Dict[str, Any] = field(default_factory=dict)
+from ada.tools.definitions import (
+    RuntimeRequirements,
+    ToolApprovalRequirement,
+    ToolCapability,
+    ToolDefinition as CanonicalToolDefinition,
+    ToolEffect,
+    ToolRisk,
+    get_canonical_tool_definition,
+)
 
-    @property
-    def parameters(self) -> Dict[str, Any]:
-        return self.argument_schema
 
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "name": self.name,
-            "description": self.description,
-            "category": self.category.value if isinstance(self.category, Enum) else str(self.category),
-            "parameters": self.argument_schema,
-        }
+class ToolDefinition(CanonicalToolDefinition):
+    """Legacy-compatible constructor for ToolDefinition in base.py."""
+
+    def __new__(
+        cls,
+        name: str,
+        description: str = "",
+        input_schema: Optional[Dict[str, Any]] = None,
+        capabilities: Any = frozenset(),
+        effects: Any = frozenset(),
+        risk: Any = ToolRisk.LOW,
+        approval: Any = ToolApprovalRequirement.NEVER,
+        runtime_requirements: Any = None,
+        tags: Any = frozenset(),
+        category: Any = None,
+        argument_schema: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> CanonicalToolDefinition:
+        schema = input_schema if input_schema is not None else (argument_schema or {})
+        rr = runtime_requirements if runtime_requirements is not None else RuntimeRequirements()
+        return CanonicalToolDefinition(
+            name=name,
+            description=description,
+            input_schema=schema,
+            capabilities=capabilities,
+            effects=effects,
+            risk=risk,
+            approval=approval,
+            runtime_requirements=rr,
+            tags=tags,
+        )
 
 
 class BaseTool(ABC):
     """Abstract base class for all governed tools in ADA."""
 
-    def __init__(self, definition: ToolDefinition) -> None:
+    def __init__(self, definition: CanonicalToolDefinition) -> None:
         self.definition = definition
 
     @property
@@ -78,6 +101,10 @@ class BaseTool(ABC):
     @property
     def input_schema(self) -> Dict[str, Any]:
         return self.definition.argument_schema
+
+    @property
+    def is_mutating(self) -> bool:
+        return self.definition.is_mutating
 
     @abstractmethod
     def execute(self, request: ToolRequest, context: Any = None) -> ToolResult:
@@ -98,24 +125,38 @@ class Tool(BaseTool):
         requires_approval: Any = None,
         category: ToolCategory = ToolCategory.READ_ONLY,
     ) -> None:
-        if isinstance(name_or_def, ToolDefinition):
+        if isinstance(name_or_def, CanonicalToolDefinition):
             super().__init__(definition=name_or_def)
             self._custom_executor = None
+            self.capability = capability
+            self.requires_approval = requires_approval
+            self.category = category
         elif isinstance(name_or_def, str):
-            tool_def = ToolDefinition(
-                name=name_or_def,
-                description=description,
-                category=category,
-                argument_schema=input_schema or {},
-            )
+            canonical = get_canonical_tool_definition(name_or_def)
+            if canonical is not None:
+                tool_def = canonical
+            else:
+                tool_def = CanonicalToolDefinition(
+                    name=name_or_def,
+                    description=description,
+                    input_schema=input_schema or {},
+                )
             super().__init__(definition=tool_def)
             self._custom_executor = executor
             self.capability = capability
             self.requires_approval = requires_approval
+            self.category = category
         else:
             if name_or_def is not None:
                 super().__init__(definition=name_or_def)
             self._custom_executor = executor
+            self.capability = capability
+            self.requires_approval = requires_approval
+            self.category = category
+
+    @property
+    def is_mutating(self) -> bool:
+        return self.definition.is_mutating
 
     @property
     def schema(self) -> Dict[str, Any]:

@@ -397,8 +397,13 @@ class TestSecurityAndGovernance(unittest.TestCase):
             temp_dir.cleanup()
 
 
+import pytest
+
+
+@pytest.mark.ollama
 class TestIntelligentPlanningRealOllama(unittest.TestCase):
     """E2E Integration test suite with local Ollama Qwen3 8B."""
+
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()

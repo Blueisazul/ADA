@@ -266,11 +266,16 @@ class TestToolSystemUnit(unittest.TestCase):
         self.assertIn("cancelled by signal", res.error)
 
 
+import pytest
+
+
+@pytest.mark.ollama
 class TestToolSystemRealOllama(unittest.TestCase):
     """
     Real E2E Integration Test running local Qwen3 8B via Ollama
     with Governed Tool System active in AppContainerSandbox + Win32JobManager (5 consecutive runs).
     """
+
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()

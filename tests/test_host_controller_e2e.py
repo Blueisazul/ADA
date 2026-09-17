@@ -14,8 +14,13 @@ from pathlib import Path
 from ada.core.controller import HostController, HostResult
 
 
+import pytest
+
+
+@pytest.mark.ollama
 class TestHostControllerE2E(unittest.TestCase):
     """Real E2E test verifying HostController end-to-end integration."""
+
 
     def setUp(self):
         self.tmp_dir = tempfile.mkdtemp()

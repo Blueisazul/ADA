@@ -22,3 +22,6 @@ include = ["ada*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "ollama: marks tests requiring a running local Ollama instance",
+]

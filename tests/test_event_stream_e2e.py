@@ -16,6 +16,9 @@ from ada.core.controller import HostController, HostResult
 from ada.events import Event, EventType
 
 
+import pytest
+
+
 class TestEventStreamE2E(unittest.TestCase):
     """Real E2E test verifying EventStream end-to-end event propagation."""
 
@@ -26,6 +29,7 @@ class TestEventStreamE2E(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
+    @pytest.mark.ollama
     def test_real_ollama_qwen3_event_stream_e2e_flow(self):
         """Full E2E traversal verifying real-time EventStream pub/sub during execution."""
         # 1. Check local Ollama daemon availability

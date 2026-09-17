@@ -114,6 +114,14 @@ def validate_command_spec(spec: CommandSpec) -> None:
                 raise CommandPolicyError(f"Invalid command path: {argument}") from error
             if spec.workspace != resolved and spec.workspace not in resolved.parents:
                 raise CommandPolicyError("Command argument path is outside the workspace")
+            from ada.security.secret_policy import is_secret_file
+            if is_secret_file(resolved):
+                raise CommandPolicyError(f"Access denied to sensitive file '{resolved.name}' in command arguments")
+        else:
+            from ada.security.secret_policy import is_secret_file
+            candidate = (spec.workspace / argument).resolve(strict=False)
+            if is_secret_file(candidate) or is_secret_file(argument):
+                raise CommandPolicyError(f"Access denied to sensitive file '{argument}' in command arguments")
 
 
 def execute_command(spec: CommandSpec, cancellation_signal= None) -> tuple[int, str, bool, int]:

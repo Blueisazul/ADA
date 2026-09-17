@@ -1,11 +1,14 @@
 from pathlib import Path
 
 from ada.security.path_policy import resolve_workspace_path
+from ada.security.secret_policy import assert_not_secret
 
 
 def apply_patch(workspace: Path, path: str, content: str, expected_old: str | None = None) -> str:
     target = resolve_workspace_path(workspace, path)
+    assert_not_secret(target, operation="patch")
     has_crlf = b"\r\n" in target.read_bytes() if target.exists() else False
+
     old = target.read_text(encoding="utf-8") if target.exists() else ""
     old_norm = old.replace("\r\n", "\n")
 

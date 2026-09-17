@@ -31,30 +31,37 @@ class LocalRuntime(RuntimeProtocol):
     def execute_action(self, action: AgentAction) -> RuntimeObservation:
         """Executes an AgentAction and produces a RuntimeObservation."""
         start_time = time.monotonic()
+        from ada.security.sanitizer import sanitize_output
+
         try:
             result = self.dispatcher.dispatch(action.tool_name, action.arguments)
             duration_ms = (time.monotonic() - start_time) * 1000.0
             output_str = str(result) if result is not None else ""
+            clean_output, redacted = sanitize_output(output_str)
             meta = result.audit_metadata() if hasattr(result, "audit_metadata") and callable(result.audit_metadata) else {}
+            final_meta = dict(meta) if isinstance(meta, dict) else {}
+            if redacted:
+                final_meta["output_sanitized"] = True
             return RuntimeObservation(
                 action_id=action.action_id,
                 tool_name=action.tool_name,
                 success=True,
-                output=output_str,
+                output=clean_output,
                 duration_ms=duration_ms,
-                metadata=meta if isinstance(meta, dict) else {},
+                metadata=final_meta,
             )
         except Exception as error:
             duration_ms = (time.monotonic() - start_time) * 1000.0
             error_type = type(error).__name__
             err_msg = str(error)
+            clean_err, _ = sanitize_output(err_msg)
             meta = error.audit_metadata() if hasattr(error, "audit_metadata") and callable(error.audit_metadata) else {}
             return RuntimeObservation(
                 action_id=action.action_id,
                 tool_name=action.tool_name,
                 success=False,
                 output="",
-                error=err_msg,
+                error=clean_err,
                 error_type=error_type,
                 duration_ms=duration_ms,
                 metadata=meta if isinstance(meta, dict) else {},

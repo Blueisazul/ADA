@@ -15,7 +15,6 @@ from ada.planning.models import (
 )
 from ada.planning.validator import PlanValidator
 from ada.planning.planner import StructuredPlanner, QwenPlanner
-from ada.planning.executor import PlanExecutor
 
 __all__ = [
     "PlanState",
@@ -28,5 +27,4 @@ __all__ = [
     "PlanValidator",
     "StructuredPlanner",
     "QwenPlanner",
-    "PlanExecutor",
 ]

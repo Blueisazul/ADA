@@ -1,8 +1,8 @@
 # type: ignore
 """
-Phase 24: Intelligent Planning Test Suite for ADA 0.3.
-Validates DAG planning contracts, PlanValidator, PlanExecutor, state machine transitions,
-failure propagation, bounded replanning, security boundaries, and real Qwen3 8B E2E runs.
+Phase 24: Intelligent Planning Test Suite for ADA.
+Validates DAG planning contracts, PlanValidator, state machine transitions,
+failure propagation, security boundaries, and real Qwen3 8B E2E runs.
 """
 
 from pathlib import Path
@@ -25,7 +25,6 @@ from ada.planning.models import (
 )
 from ada.planning.validator import PlanValidator
 from ada.planning.planner import QwenPlanner
-from ada.planning.executor import PlanExecutor
 from ada.security.policy import PathPolicy
 from ada.tools.base import ToolRequest, ToolResult, ToolDefinition, ToolCategory
 from ada.tools.builtins import ListFilesTool, ReadFileTool, SearchTextTool, InspectSymbolTool, RunTestTool
@@ -201,180 +200,21 @@ class TestPlanValidator(unittest.TestCase):
             self.validator.validate(plan)
 
 
-class TestPlanExecutor(unittest.TestCase):
-    """Unit tests for PlanExecutor sequential driver and state machine."""
-
-    def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.workspace = Path(self.temp_dir.name).resolve()
-        (self.workspace / "calculator.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
-        (self.workspace / "test_calculator.py").write_text("from calculator import add\nassert add(1, 2) == 3\nprint('PASS')\n", encoding="utf-8")
-
-        self.registry = ToolRegistry()
-        self.registry.register(ReadFileTool(self.workspace))
-        self.registry.register(ListFilesTool(self.workspace))
-        self.registry.register(SearchTextTool(self.workspace))
-        self.registry.register(RunTestTool(self.workspace))
-
-        self.executor = TaskExecutor()
-        self.reasoner = MockReasoner(return_success=True)
-        self.verifier = VerificationEngine()
-        self.agent_loop = AgentLoop(self.workspace, self.executor, self.reasoner, self.verifier)
-
-        self.llm_client = DummyLLMClient()
-        self.planner = QwenPlanner(self.llm_client, self.workspace)
-        self.validator = PlanValidator(self.workspace, tool_registry=self.registry)
-        self.plan_executor = PlanExecutor(self.workspace, self.agent_loop, self.planner, self.validator)
-
-    def tearDown(self) -> None:
-        self.temp_dir.cleanup()
-
-    def test_get_ready_steps_and_dependency_resolution(self) -> None:
-        step1 = PlanStep(id="step_1", objective="Step 1", verification_criteria=["V1"])
-        step2 = PlanStep(id="step_2", objective="Step 2", dependencies=["step_1"], verification_criteria=["V2"])
-        step3 = PlanStep(id="step_3", objective="Step 3", dependencies=["step_1"], verification_criteria=["V3"])
-        step4 = PlanStep(id="step_4", objective="Step 4", dependencies=["step_2", "step_3"], verification_criteria=["V4"])
-
-        plan = StructuredPlan.create(goal="DAG Test", steps=[step1, step2, step3, step4])
-
-        # Initially only step_1 is ready
-        ready = self.plan_executor.get_ready_steps(plan)
-        self.assertEqual([s.id for s in ready], ["step_1"])
-
-        # Mark step_1 completed
-        step1.status = PlanStepState.COMPLETED
-        ready = self.plan_executor.get_ready_steps(plan)
-        self.assertEqual([s.id for s in ready], ["step_2", "step_3"])
-
-        # Mark step_2 completed (step_3 still pending) -> step_4 not ready yet
-        step2.status = PlanStepState.COMPLETED
-        ready = self.plan_executor.get_ready_steps(plan)
-        self.assertEqual([s.id for s in ready], ["step_3"])
-
-        # Mark step_3 completed -> step_4 becomes ready
-        step3.status = PlanStepState.COMPLETED
-        ready = self.plan_executor.get_ready_steps(plan)
-        self.assertEqual([s.id for s in ready], ["step_4"])
-
-    def test_sequential_execution_and_state_transitions(self) -> None:
-        step1 = PlanStep(id="step_1", objective="Step 1", allowed_tools=["read_file"], verification_criteria=["V1"])
-        step2 = PlanStep(id="step_2", objective="Step 2", dependencies=["step_1"], allowed_tools=["list_files"], verification_criteria=["V2"])
-        plan = StructuredPlan.create(goal="Execution Test", steps=[step1, step2])
-
-        final_state, executed_plan = self.plan_executor.execute_plan(plan, ["python", "-B", "test_calculator.py"])
-        self.assertEqual(final_state, PlanState.COMPLETED)
-        self.assertEqual(executed_plan.steps[0].status, PlanStepState.COMPLETED)
-        self.assertEqual(executed_plan.steps[1].status, PlanStepState.COMPLETED)
-
-    def test_failure_propagation_blocks_dependents(self) -> None:
-        # Configure reasoner to fail
-        failing_reasoner = MockReasoner(return_success=False)
-        agent_loop = AgentLoop(self.workspace, self.executor, failing_reasoner, self.verifier)
-        plan_executor = PlanExecutor(self.workspace, agent_loop, self.planner, self.validator, max_plan_revisions=0)
-
-        step1 = PlanStep(id="step_1", objective="Step 1", verification_criteria=["V1"])
-        step2 = PlanStep(id="step_2", objective="Step 2", dependencies=["step_1"], verification_criteria=["V2"])
-        plan = StructuredPlan.create(goal="Failure Prop", steps=[step1, step2])
-
-        (self.workspace / "fail.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
-        final_state, executed_plan = plan_executor.execute_plan(plan, ["python", "-B", "fail.py"])
-        self.assertEqual(final_state, PlanState.FAILED)
-        self.assertEqual(executed_plan.steps[0].status, PlanStepState.FAILED)
-        self.assertEqual(executed_plan.steps[1].status, PlanStepState.BLOCKED)
-
-    def test_cancellation_propagation(self) -> None:
-        cancel_signal = CancellationSignal()
-        plan_executor = PlanExecutor(
-            self.workspace, self.agent_loop, self.planner, self.validator, cancellation_signal=cancel_signal
-        )
-        step1 = PlanStep(id="step_1", objective="Step 1", verification_criteria=["V1"])
-        plan = StructuredPlan.create(goal="Cancel Test", steps=[step1])
-
-        cancel_signal.cancel()
-        final_state, executed_plan = plan_executor.execute_plan(plan, ["python", "-B", "test_calculator.py"])
-        self.assertEqual(final_state, PlanState.CANCELLED)
-
-
-class TestReplanning(unittest.TestCase):
-    """Unit tests for evidence-driven replanning flow and revision budget limits."""
-
-    def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.workspace = Path(self.temp_dir.name).resolve()
-        (self.workspace / "test_calculator.py").write_text("print('PASS')\n", encoding="utf-8")
-        (self.workspace / "fail.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
-
-        self.registry = ToolRegistry()
-        self.registry.register(ReadFileTool(self.workspace))
-        self.registry.register(ListFilesTool(self.workspace))
-
-        self.executor = TaskExecutor()
-        self.verifier = VerificationEngine()
-        self.validator = PlanValidator(self.workspace, tool_registry=self.registry)
-
-    def tearDown(self) -> None:
-        self.temp_dir.cleanup()
-
-    def test_replanning_flow_and_revision_history(self) -> None:
-        from ada.core.agent_loop import FileModificationRequest
-
-        class ReplanMockReasoner:
-            def __init__(self) -> None:
-                self.calls = 0
-
-            def diagnose(self, objective: str, history: List[Any]) -> Tuple[str, AgentDecision]:
-                self.calls += 1
-                if self.calls == 1:
-                    return "Fail 1", AgentDecision(
-                        decision_type=AgentDecisionType.MODIFY,
-                        reason="Repair fail.py",
-                        modification_request=FileModificationRequest(
-                            path=Path("fail.py"),
-                            replacement_content="print('PASS')\n",
-                            reason="Fix failing script",
-                        ),
-                    )
-                return "OK", AgentDecision(decision_type=AgentDecisionType.COMPLETE, reason="Fixed on revised plan")
-
-        agent_loop = AgentLoop(self.workspace, self.executor, ReplanMockReasoner(), self.verifier)
-        planner = QwenPlanner(DummyLLMClient(), self.workspace)
-        plan_executor = PlanExecutor(self.workspace, agent_loop, planner, self.validator, max_plan_revisions=2)
-
-        step1 = PlanStep(id="step_1", objective="Initial step", verification_criteria=["V1"])
-        plan = StructuredPlan.create(goal="Replan Test", steps=[step1])
-
-        # Step fails initially because fail.py exits 1, reasoner applies repair, replan runs repaired fail.py
-        final_state, executed_plan = plan_executor.execute_plan(plan, ["python", "-B", "fail.py"])
-        self.assertEqual(final_state, PlanState.COMPLETED)
-
-    def test_revision_budget_limit_exceeded(self) -> None:
-        failing_reasoner = MockReasoner(return_success=False)
-        agent_loop = AgentLoop(self.workspace, self.executor, failing_reasoner, self.verifier)
-        planner = QwenPlanner(DummyLLMClient(), self.workspace)
-        plan_executor = PlanExecutor(self.workspace, agent_loop, planner, self.validator, max_plan_revisions=0)
-
-        step1 = PlanStep(id="step_1", objective="Failing step", verification_criteria=["V1"])
-        plan = StructuredPlan.create(goal="Replan Limit Test", steps=[step1])
-
-        final_state, executed_plan = plan_executor.execute_plan(plan, ["python", "-B", "fail.py"])
-        self.assertEqual(final_state, PlanState.FAILED)
-        self.assertEqual(executed_plan.metadata.get("failure_reason"), "PLAN_REVISION_LIMIT_EXCEEDED")
-
-
 class TestSecurityAndGovernance(unittest.TestCase):
     """Unit tests for security boundaries, path traversal, prompt injection, and process isolation."""
 
     def test_no_direct_process_execution(self) -> None:
         """Verifies planning modules do not import or call raw subprocess or os.system execution."""
         import inspect
-        from ada.planning import validator, planner, executor
+        from ada.planning import validator, planner
 
-        for module in (validator, planner, executor):
+        for module in (validator, planner):
             source = inspect.getsource(module)
             self.assertNotIn("subprocess.run", source)
             self.assertNotIn("shell=True", source)
             self.assertNotIn("os.system", source)
             self.assertNotIn("CreateProcess", source)
+
 
     def test_prompt_injection_contained_in_observation(self) -> None:
         """Verifies malicious file prompt injection stays wrapped as untrusted observation data."""

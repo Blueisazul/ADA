@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 from typing import List, Optional, Set, Tuple
 
-from ada.core.agent_loop import AgentIteration
+from ada.core.models import AgentIteration
 from ada.execution.sandbox import CancellationSignal
 from ada.security.policy import PathPolicy
 

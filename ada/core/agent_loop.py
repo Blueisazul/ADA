@@ -24,70 +24,16 @@ from ada.security.policy import (
     PathTraversalError,
     WorkspaceViolationError,
 )
-from ada.core.models import Project, Task
+from ada.core.models import (
+    AgentDecision,
+    AgentDecisionType,
+    AgentIteration,
+    AgentLoopState,
+    FileModificationRequest,
+    Project,
+    Task,
+)
 from ada.verification.engine import VerificationEngine, VerificationResult
-
-
-class AgentLoopState(str, Enum):
-    """Explicit lifecycle states for AgentLoop."""
-    PLANNING = "PLANNING"
-    EXECUTING = "EXECUTING"
-    OBSERVING = "OBSERVING"
-    DIAGNOSING = "DIAGNOSING"
-    MODIFYING = "MODIFYING"
-    TESTING = "TESTING"
-    VERIFYING = "VERIFYING"
-    COMPLETED = "COMPLETED"
-    FAILED = "FAILED"
-    CANCELLED = "CANCELLED"
-    ITERATION_LIMIT = "ITERATION_LIMIT"
-
-
-class AgentDecisionType(str, Enum):
-    """Structured decision types produced by AgentReasoner."""
-    CONTINUE = "CONTINUE"
-    MODIFY = "MODIFY"
-    RETRY = "RETRY"
-    COMPLETE = "COMPLETE"
-    FAIL = "FAIL"
-    TOOL_CALL = "TOOL_CALL"
-
-
-@dataclass(frozen=True)
-class FileModificationRequest:
-    """Governed file modification request."""
-    path: Path
-    replacement_content: str
-    reason: str
-    target_content: Optional[str] = None
-
-
-@dataclass(frozen=True)
-class AgentDecision:
-    """Structured decision output from reasoner."""
-    decision_type: AgentDecisionType
-    reason: str
-    modification_request: Optional[FileModificationRequest] = None
-    next_command: Optional[List[str]] = None
-    tool_request: Optional[Any] = None
-
-
-@dataclass
-class AgentIteration:
-    """Full telemetry capture for a single loop iteration."""
-    iteration_id: str
-    attempt_number: int
-    state: AgentLoopState
-    input_objective: str
-    action_command: Tuple[str, ...]
-    exit_code: Optional[int] = None
-    stdout: str = ""
-    stderr: str = ""
-    diagnosis: str = ""
-    decision: Optional[AgentDecision] = None
-    execution_success: bool = False
-    verification_success: bool = False
-    error: Optional[str] = None
 
 
 class AgentReasoner(ABC):
@@ -159,6 +105,7 @@ class AgentLoop:
         verification_engine: Optional[VerificationEngine] = None,
         max_iterations: int = 5,
         tool_executor: Optional[Any] = None,
+        dispatcher: Optional[Any] = None,
     ) -> None:
         self.workspace = Path(workspace).resolve()
         self.task_executor = task_executor
@@ -166,7 +113,7 @@ class AgentLoop:
         self.verification_engine = verification_engine
         self.max_iterations = max_iterations
         self.path_policy = PathPolicy(self.workspace)
-        self.tool_executor = tool_executor
+        self.dispatcher = dispatcher
         self.tool_call_count = 0
 
     def _apply_file_modification(self, req: FileModificationRequest) -> None:
@@ -288,24 +235,41 @@ class AgentLoop:
 
             elif decision.decision_type == AgentDecisionType.TOOL_CALL and decision.tool_request:
                 iter_record.state = AgentLoopState.MODIFYING
-                if not self.tool_executor:
-                    from ada.tools.executor import ToolExecutor
-                    self.tool_executor = ToolExecutor(self.workspace, executor=self.task_executor)
+                tool_req = decision.tool_request
+                tool_name = getattr(tool_req, "name", None) or (tool_req.get("name") if isinstance(tool_req, dict) else str(tool_req))
+                tool_args = getattr(tool_req, "arguments", None) or (tool_req.get("arguments") if isinstance(tool_req, dict) else {})
 
-                t_res = self.tool_executor.execute_tool(
-                    decision.tool_request,
-                    self.tool_call_count,
-                    cancellation_signal=cancellation_signal,
-                )
-                self.tool_call_count += 1
+                if not self.dispatcher:
+                    from ada.tools.bootstrap import build_canonical_tool_registry
+                    from ada.tools.dispatcher import ToolDispatcher
+                    from ada.tools.approvals import ApprovalManager
+                    from ada.tools.audit import AuditLog
+                    from ada.security.permissions import Policy
 
-                iter_record.stdout = t_res.to_observation_string()
-                iter_record.execution_success = t_res.success
-                if not t_res.success and t_res.error and "budget exceeded" in t_res.error.lower():
-                    iter_record.error = t_res.error
-                    iter_record.state = AgentLoopState.FAILED
-                    history.append(iter_record)
-                    return AgentLoopState.FAILED, history
+                    pol = Policy(workspace_root=self.workspace)
+                    reg = build_canonical_tool_registry(self.workspace, pol)
+                    self.dispatcher = ToolDispatcher(reg, pol, ApprovalManager(), AuditLog())
+
+                try:
+                    raw_res = self.dispatcher.dispatch(tool_name, tool_args)
+                    res_str = str(raw_res) if raw_res is not None else ""
+                    iter_record.stdout = (
+                        f'<tool_observation tool="{tool_name}" status="SUCCESS">\n'
+                        f"  {res_str}\n"
+                        f"</tool_observation>"
+                    )
+                    iter_record.execution_success = True
+                except Exception as ex:
+                    iter_record.stdout = (
+                        f'<tool_observation tool="{tool_name}" status="FAILED: {ex}">\n'
+                        f"</tool_observation>"
+                    )
+                    iter_record.execution_success = False
+                    iter_record.error = f"Tool execution exception: {ex}"
+                    if "budget exceeded" in str(ex).lower():
+                        iter_record.state = AgentLoopState.FAILED
+                        history.append(iter_record)
+                        return AgentLoopState.FAILED, history
 
             elif decision.decision_type == AgentDecisionType.FAIL:
                 iter_record.state = AgentLoopState.FAILED

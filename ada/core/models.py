@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import uuid
 
 from ada.domain.task import Task, TaskPriority, TaskStatus
@@ -228,3 +228,64 @@ class ServiceResponse:
             "duration_ms": self.duration_ms,
         }
 
+
+class AgentLoopState(str, Enum):
+    """Explicit lifecycle states for AgentLoop."""
+    PLANNING = "PLANNING"
+    EXECUTING = "EXECUTING"
+    OBSERVING = "OBSERVING"
+    DIAGNOSING = "DIAGNOSING"
+    MODIFYING = "MODIFYING"
+    TESTING = "TESTING"
+    VERIFYING = "VERIFYING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+    ITERATION_LIMIT = "ITERATION_LIMIT"
+
+
+class AgentDecisionType(str, Enum):
+    """Structured decision types produced by AgentReasoner."""
+    CONTINUE = "CONTINUE"
+    MODIFY = "MODIFY"
+    RETRY = "RETRY"
+    COMPLETE = "COMPLETE"
+    FAIL = "FAIL"
+    TOOL_CALL = "TOOL_CALL"
+
+
+@dataclass(frozen=True)
+class FileModificationRequest:
+    """Governed file modification request."""
+    path: Path
+    replacement_content: str
+    reason: str
+    target_content: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class AgentDecision:
+    """Structured decision output from reasoner."""
+    decision_type: AgentDecisionType
+    reason: str
+    modification_request: Optional[FileModificationRequest] = None
+    next_command: Optional[List[str]] = None
+    tool_request: Optional[Any] = None
+
+
+@dataclass
+class AgentIteration:
+    """Full telemetry capture for a single loop iteration."""
+    iteration_id: str
+    attempt_number: int
+    state: AgentLoopState
+    input_objective: str
+    action_command: Tuple[str, ...]
+    exit_code: Optional[int] = None
+    stdout: str = ""
+    stderr: str = ""
+    diagnosis: str = ""
+    decision: Optional[AgentDecision] = None
+    execution_success: bool = False
+    verification_success: bool = False
+    error: Optional[str] = None

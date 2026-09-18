@@ -11,11 +11,11 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from ada.core.agent_loop import (
+from ada.core.agent_loop import AgentReasoner
+from ada.core.models import (
     AgentDecision,
     AgentDecisionType,
     AgentIteration,
-    AgentReasoner,
     FileModificationRequest,
 )
 from ada.core.llm_client import (

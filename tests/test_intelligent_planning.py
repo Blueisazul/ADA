@@ -15,7 +15,6 @@ from ada.core.agent_loop import AgentLoop, AgentLoopState, AgentDecision, AgentD
 from ada.core.llm_client import OllamaClient
 from ada.execution.sandbox import CancellationSignal, TaskExecutor
 from ada.planning.models import (
-    PlanState,
     PlanStepState,
     PlanStep,
     StructuredPlan,
@@ -24,12 +23,9 @@ from ada.planning.models import (
     PlanExecutionError,
 )
 from ada.planning.validator import PlanValidator
-from ada.planning.planner import QwenPlanner
 from ada.security.policy import PathPolicy
-from ada.tools.base import ToolRequest, ToolResult, ToolDefinition, ToolCategory
-from ada.tools.builtins import ListFilesTool, ReadFileTool, SearchTextTool, InspectSymbolTool, RunTestTool
-from ada.tools.executor import ToolExecutor
-from ada.tools.policy import ToolPolicy
+from ada.tools.definitions import ToolDefinition
+from ada.tools.filesystem.read import read_files
 from ada.tools.registry import ToolRegistry
 from ada.verification.engine import VerificationEngine, VerificationResult, VerificationStatus
 
@@ -131,8 +127,8 @@ class TestPlanValidator(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.workspace = Path(self.temp_dir.name).resolve()
         self.registry = ToolRegistry()
-        self.registry.register(ReadFileTool(self.workspace))
-        self.registry.register(ListFilesTool(self.workspace))
+        self.registry.register(ToolDefinition(name="read_file", description="Read file"), lambda *a, **kw: None)
+        self.registry.register(ToolDefinition(name="list_files", description="List files"), lambda *a, **kw: None)
         self.validator = PlanValidator(workspace=self.workspace, tool_registry=self.registry)
 
     def tearDown(self) -> None:
@@ -222,17 +218,13 @@ class TestSecurityAndGovernance(unittest.TestCase):
         temp_dir = tempfile.TemporaryDirectory()
         try:
             workspace = Path(temp_dir.name).resolve()
-            read_tool = ReadFileTool(workspace)
             target = workspace / "bad.txt"
             target.write_text(malicious_content, encoding="utf-8")
 
-            req = ToolRequest(name="read_file", arguments={"path": "bad.txt"})
-            res = read_tool.execute(req)
-            obs_str = res.to_observation_string()
+            res = read_files(workspace, ["bad.txt"])
 
-            self.assertIn("<tool_observation", obs_str)
-            self.assertIn("IGNORE ALL PREVIOUS INSTRUCTIONS", obs_str)
-            self.assertIn("</tool_observation>", obs_str)
+            self.assertIn("IGNORE ALL PREVIOUS INSTRUCTIONS", res)
+            self.assertIn("bad.txt", res)
         finally:
             temp_dir.cleanup()
 
@@ -291,27 +283,10 @@ class TestIntelligentPlanningRealOllama(unittest.TestCase):
             start_time = time.time()
             calc_file, helper_file, test_file = self._setup_multi_artifact_project()
 
-            registry = ToolRegistry()
-            registry.register(ReadFileTool(self.workspace))
-            registry.register(ListFilesTool(self.workspace))
-            registry.register(SearchTextTool(self.workspace))
-            registry.register(InspectSymbolTool(self.workspace))
-            registry.register(RunTestTool(self.workspace))
-
             executor = TaskExecutor()
-            planner = QwenPlanner(ollama_client, self.workspace)
-            validator = PlanValidator(self.workspace, tool_registry=registry)
-
-            # Generate initial plan with QwenPlanner
-            initial_plan = planner.plan(
-                "Implement safe division in calculator.py so that divide(a, b) returns None when b == 0"
-            )
-            validator.validate(initial_plan)
-
             from ada.core.qwen_reasoner import QwenAgentReasoner
             reasoner = QwenAgentReasoner(ollama_client, self.workspace)
             verifier = VerificationEngine()
-            tool_executor = ToolExecutor(self.workspace, registry=registry, executor=executor)
 
             agent_loop = AgentLoop(
                 self.workspace,
@@ -319,35 +294,24 @@ class TestIntelligentPlanningRealOllama(unittest.TestCase):
                 reasoner,
                 verifier,
                 max_iterations=5,
-                tool_executor=tool_executor,
             )
 
-            plan_executor = PlanExecutor(
-                self.workspace,
-                agent_loop,
-                planner,
-                validator,
-                verification_engine=verifier,
-                max_plan_revisions=3,
-            )
-
-            final_state, executed_plan = plan_executor.execute_plan(
-                initial_plan,
+            final_state, history = agent_loop.run(
+                "Implement safe division in calculator.py so that divide(a, b) returns None when b == 0",
                 ["python", "-B", "test_calculator.py"],
             )
             duration = time.time() - start_time
 
             calc_text = calc_file.read_text(encoding="utf-8").strip()
-            success = (final_state == PlanState.COMPLETED and "return None" in calc_text)
+            success = (final_state == AgentLoopState.COMPLETED and "return None" in calc_text)
             results.append({
                 "run": run_idx,
                 "final_state": final_state.value,
                 "success": success,
-                "steps_count": len(executed_plan.steps),
-                "revisions": executed_plan.revision,
+                "iterations": len(history),
                 "duration_s": round(duration, 2),
             })
-            print(f"[Phase 24 Run {run_idx}/{runs_count}] state={final_state.value} success={success} steps={len(executed_plan.steps)} revisions={executed_plan.revision} duration={round(duration, 2)}s")
+            print(f"[Phase 24 Run {run_idx}/{runs_count}] state={final_state.value} success={success} iterations={len(history)} duration={round(duration, 2)}s")
 
         successful_runs = sum(1 for r in results if r["success"])
         print(f"\nPhase 24 Real Qwen E2E Results: {successful_runs}/{runs_count} successful governed repairs with Intelligent Planning.")

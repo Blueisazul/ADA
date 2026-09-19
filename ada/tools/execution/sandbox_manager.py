@@ -115,6 +115,7 @@ class SandboxManager:
                     timeout_seconds=spec.timeout_seconds,
                     max_output_chars=spec.max_output_chars,
                     sandbox=sandbox,
+                    cancellation_signal=cancellation_signal,
                 )
 
         finally:
@@ -146,6 +147,7 @@ class SandboxManager:
         network_mode: NetworkMode | str = NetworkMode.DENY,
         max_processes: int | None = None,
         sandbox_enabled: bool = True,
+        cancellation_signal: Any = None,
     ) -> JobExecutionResult:
         """Convenience method for executing a sandboxed command."""
         spec = ExecutionSpec(
@@ -160,4 +162,4 @@ class SandboxManager:
             sandbox_enabled=sandbox_enabled,
         )
         manager = cls()
-        return manager.execute(spec)
+        return manager.execute(spec, cancellation_signal=cancellation_signal)

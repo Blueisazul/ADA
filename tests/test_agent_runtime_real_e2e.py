@@ -48,18 +48,21 @@ class TestAgentRuntimeRealE2E(unittest.TestCase):
         self.assertEqual(ws, self.workspace)
         self.assertIsInstance(loop.runtime, LocalRuntime)
 
-        # Track actions executed through Runtime
+        # Track actions executed through Dispatcher / Runtime
         executed_actions = []
-        original_execute_action = loop.runtime.execute_action
+        original_dispatch = loop.dispatcher.dispatch
 
-        def tracking_execute(action: AgentAction) -> RuntimeObservation:
-            executed_actions.append(action)
-            return original_execute_action(action)
+        def tracking_dispatch(name, arguments, **kwargs):
+            executed_actions.append(AgentAction.create(tool_name=name, arguments=arguments))
+            return original_dispatch(name, arguments, **kwargs)
 
-        loop.runtime.execute_action = tracking_execute
+        loop.dispatcher.dispatch = tracking_dispatch
+        loop.runtime.execute_action = lambda action, cancellation_signal=None: loop.dispatcher.dispatch(
+            action.tool_name, action.arguments, cancellation_signal=cancellation_signal, return_observation=True, action_id=action.action_id
+        )
 
         # 4. Run real prompt against Qwen3 8B
-        objective = "Use apply_patch to change the text in sample.txt from 'Hello World' to 'Hello ADA 0.4'."
+        objective = "Call read_files for sample.txt then use apply_patch to change 'Hello World' to 'Hello ADA 0.4' in sample.txt."
         result = loop.run(objective)
 
         # 5. Assertions

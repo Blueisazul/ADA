@@ -43,3 +43,32 @@ class RuntimeObservation:
     error_type: Optional[str] = None
     duration_ms: float = 0.0
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Returns JSON-safe dictionary representation of observation."""
+        return {
+            "action_id": self.action_id,
+            "tool_name": self.tool_name,
+            "success": self.success,
+            "output": self.output,
+            "error": self.error,
+            "error_type": self.error_type,
+            "duration_ms": self.duration_ms,
+            "metadata": {
+                k: v for k, v in self.metadata.items() if not k.startswith("_")
+            },
+        }
+
+
+@dataclass(frozen=True)
+class ApprovedExecutionRequest:
+    """
+    Typed, immutable request representing a tool operation that has passed
+    all governance checks (identity, validation, policy, approval, pre-checkpoint)
+    in ToolDispatcher and is ready for physical execution by ExecutionRuntime.
+    """
+    action: AgentAction
+    definition: Any
+    handler: Any
+    arguments: Dict[str, Any] = field(default_factory=dict)
+    metadata: Dict[str, Any] = field(default_factory=dict)

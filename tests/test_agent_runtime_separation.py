@@ -22,6 +22,9 @@ from ada.tools.approvals import ApprovalManager
 from ada.tools.audit import AuditLog
 
 
+from ada.runtime.action import ApprovedExecutionRequest
+
+
 class DummyRuntime(RuntimeProtocol):
     """Mock runtime for testing Agent action production without physical execution."""
 
@@ -32,7 +35,17 @@ class DummyRuntime(RuntimeProtocol):
     def definitions(self):
         return self._definitions
 
-    def execute_action(self, action: AgentAction) -> RuntimeObservation:
+    def execute_approved(self, request: ApprovedExecutionRequest, cancellation_signal=None) -> RuntimeObservation:
+        action = request.action
+        self.executed_actions.append(action)
+        return RuntimeObservation(
+            action_id=action.action_id,
+            tool_name=action.tool_name,
+            success=True,
+            output=f"Executed {action.tool_name} with {action.arguments}",
+        )
+
+    def execute_action(self, action: AgentAction, cancellation_signal=None) -> RuntimeObservation:
         self.executed_actions.append(action)
         return RuntimeObservation(
             action_id=action.action_id,

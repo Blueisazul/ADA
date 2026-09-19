@@ -61,12 +61,31 @@ class AgentLoop:
         self.max_tool_result_chars = max_tool_result_chars
         self._active_state: Optional[AgentState] = None
 
-        # UNIFIED RUNTIME EXECUTION PATH:
-        # ToolDispatcher is wrapped inside LocalRuntime adapter if passed directly.
-        if runtime is not None:
-            self._runtime: RuntimeProtocol = runtime
-        elif dispatcher is not None:
-            self._runtime = LocalRuntime(dispatcher)
+        # UNIFIED CONTROL & EXECUTION PLANE INITIALIZATION:
+        if dispatcher is not None:
+            self._dispatcher = dispatcher
+            if hasattr(dispatcher, "runtime") and dispatcher.runtime is not None:
+                self._runtime: RuntimeProtocol = dispatcher.runtime
+            else:
+                self._runtime = LocalRuntime()
+                dispatcher.runtime = self._runtime
+        elif runtime is not None:
+            self._runtime = runtime
+            if hasattr(runtime, "dispatcher") and getattr(runtime, "dispatcher") is not None:
+                self._dispatcher = getattr(runtime, "dispatcher")
+            else:
+                from ada.tools.registry import ToolRegistry
+                from ada.security.permissions import Policy
+                from ada.tools.approvals import ApprovalManager
+                from ada.tools.audit import AuditLog
+                ws_path = Path(self.workspace) if self.workspace else Path.cwd()
+                self._dispatcher = ToolDispatcher(
+                    registry=ToolRegistry(),
+                    policy=Policy(workspace_root=ws_path),
+                    approvals=ApprovalManager(),
+                    audit=AuditLog(ws_path / "audit.jsonl"),
+                    runtime=runtime,
+                )
         else:
             raise ValueError("AgentLoop requires either a runtime or a dispatcher instance")
 
@@ -77,10 +96,8 @@ class AgentLoop:
 
     @property
     def dispatcher(self) -> Any:
-        """Compatibility property returning underlying ToolDispatcher if wrapped in LocalRuntime."""
-        if hasattr(self._runtime, "dispatcher"):
-            return getattr(self._runtime, "dispatcher")
-        return self._runtime
+        """Returns the governing ToolDispatcher instance."""
+        return self._dispatcher
 
     def run(self, user_message: str, state: Optional[AgentState] = None, project_context: str = "") -> str:
         state = state or AgentState()
@@ -140,11 +157,20 @@ class AgentLoop:
                 if count > self.max_repeated_tool_calls:
                     return self._terminate(state, "repeated_tool_call", False, f"Repeated identical call to {call.name}", turn_errors)
 
-                # --- AGENT DECIDES ACTION -> RUNTIME EXECUTES ACTION -> RUNTIME RETURNS OBSERVATION ---
+                # --- AGENTLOOP -> TOOLDISPATCHER -> APPROVEDEXECUTIONREQUEST -> EXECUTIONRUNTIME ---
                 action = AgentAction.create(tool_name=call.name, arguments=call.arguments, action_id=call.id)
                 self._emit("tool_start", call.name, {"arguments": call.arguments})
 
-                observation: RuntimeObservation = self._runtime.execute_action(action)
+                canc_sig = getattr(state, "cancellation_signal", None) or getattr(self, "cancellation_signal", None)
+                observation: RuntimeObservation = self.dispatcher.dispatch(
+                    call.name,
+                    call.arguments,
+                    cancellation_signal=canc_sig,
+                    return_observation=True,
+                    action_id=call.id,
+                )
+                if not getattr(observation, "action_id", None) or observation.action_id.startswith(("blocked_", "unknown_", "invalid_", "denied_", "rejected_", "checkpoint_fail_", "err_")):
+                    observation.action_id = call.id
 
                 if observation.success:
                     result = observation.output

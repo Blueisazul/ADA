@@ -388,7 +388,34 @@ class Win32JobManager:
         if max_output_chars <= 0:
             raise ValueError("max_output_chars must be positive (> 0)")
 
+        # Pre-execution cancellation check: prevent process spawn if cancellation is already active
+        is_pre_cancelled = False
+        if cancellation_signal is not None:
+            if hasattr(cancellation_signal, "is_requested") and callable(cancellation_signal.is_requested):
+                is_pre_cancelled = cancellation_signal.is_requested()
+            elif hasattr(cancellation_signal, "is_cancelled") and callable(cancellation_signal.is_cancelled):
+                is_pre_cancelled = cancellation_signal.is_cancelled()
+
+        if is_pre_cancelled:
+            sb_enabled = bool(sandbox and getattr(sandbox, "is_prepared", False))
+            sb_type = "appcontainer+job" if sb_enabled else "job"
+            sb_sid = getattr(sandbox, "sid_string", None) if sb_enabled else None
+            return JobExecutionResult(
+                exit_code=1,
+                stdout="",
+                stderr="",
+                timed_out=False,
+                output_truncated=False,
+                duration_ms=0,
+                sandbox_enabled=sb_enabled,
+                sandbox_type=sb_type,
+                appcontainer_sid=sb_sid,
+                job_object=True,
+                cancelled=True,
+            )
+
         cmd_line = subprocess.list2cmdline([executable, *(arguments or [])])
+
         cwd_str = str(cwd) if cwd is not None else None
 
         # Step 1: Create I/O Pipes

@@ -362,16 +362,20 @@ class HostController:
             return {"status": "error", "error": str(error)}
 
     def fetch_web(self, url: str) -> str:
-        res = self.loop.runtime.execute_action(
-            AgentAction.create("fetch_web", {"url": url, "purpose": "CLI connectivity check"})
+        res = self.loop.dispatcher.dispatch(
+            "fetch_web",
+            {"url": url, "purpose": "CLI connectivity check"},
+            return_observation=True,
         )
         if res.success:
             return res.output
         raise RuntimeError(res.error or "Web fetch failed")
 
     def search_web(self, query: str) -> str:
-        res = self.loop.runtime.execute_action(
-            AgentAction.create("search_web", {"query": query})
+        res = self.loop.dispatcher.dispatch(
+            "search_web",
+            {"query": query},
+            return_observation=True,
         )
         if res.success:
             return res.output

@@ -281,6 +281,77 @@ class TestExecutionRuntimeFormal(unittest.TestCase):
         self.assertIn("[REDACTED", obs.output)
         self.assertTrue(obs.metadata.get("output_sanitized"))
 
+    def test_k_contract_action_invalid_type(self):
+        """K1. ApprovedExecutionRequest rejects non-AgentAction action with TypeError."""
+        tool_def = ToolDefinition(name="test_tool", description="test")
+        with self.assertRaises(TypeError):
+            ApprovedExecutionRequest(action="invalid_action", definition=tool_def, handler=lambda: "ok")
+
+    def test_l_contract_definition_invalid_type(self):
+        """K2. ApprovedExecutionRequest rejects non-ToolDefinition definition with TypeError."""
+        action = AgentAction.create("test_tool")
+        with self.assertRaises(TypeError):
+            ApprovedExecutionRequest(action=action, definition="invalid_def", handler=lambda: "ok")
+
+    def test_m_contract_tool_name_mismatch(self):
+        """K3. ApprovedExecutionRequest rejects mismatched tool names between action and definition with ValueError."""
+        action = AgentAction.create("tool_a")
+        tool_def = ToolDefinition(name="tool_b", description="test")
+        with self.assertRaises(ValueError):
+            ApprovedExecutionRequest(action=action, definition=tool_def, handler=lambda: "ok")
+
+    def test_n_contract_arguments_invalid_type(self):
+        """K4. ApprovedExecutionRequest rejects non-dict arguments with TypeError."""
+        action = AgentAction.create("test_tool")
+        tool_def = ToolDefinition(name="test_tool", description="test")
+        with self.assertRaises(TypeError):
+            ApprovedExecutionRequest(action=action, definition=tool_def, handler=lambda: "ok", arguments="not_a_dict")
+
+    def test_o_contract_handler_none(self):
+        """K5. ApprovedExecutionRequest rejects None handler with TypeError."""
+        action = AgentAction.create("test_tool")
+        tool_def = ToolDefinition(name="test_tool", description="test")
+        with self.assertRaises(TypeError):
+            ApprovedExecutionRequest(action=action, definition=tool_def, handler=None)
+
+    def test_p_contract_handler_invalid_shape(self):
+        """K6. ApprovedExecutionRequest rejects non-callable, non-executable handler with TypeError."""
+        action = AgentAction.create("test_tool")
+        tool_def = ToolDefinition(name="test_tool", description="test")
+        with self.assertRaises(TypeError):
+            ApprovedExecutionRequest(action=action, definition=tool_def, handler="not_executable")
+
+    def test_q_contract_valid_request(self):
+        """K7. ApprovedExecutionRequest succeeds for valid parameters."""
+        action = AgentAction.create("valid_tool", {"arg": 1})
+        tool_def = ToolDefinition(name="valid_tool", description="test")
+        req = ApprovedExecutionRequest(action=action, definition=tool_def, handler=lambda: "ok", arguments={"arg": 1})
+        self.assertEqual(req.action.tool_name, "valid_tool")
+        self.assertEqual(req.definition.name, "valid_tool")
+
+    def test_r_contract_frozen_immutability(self):
+        """K8. ApprovedExecutionRequest is frozen and immutable."""
+        action = AgentAction.create("valid_tool")
+        tool_def = ToolDefinition(name="valid_tool", description="test")
+        req = ApprovedExecutionRequest(action=action, definition=tool_def, handler=lambda: "ok")
+        with self.assertRaises(Exception):
+            req.action = AgentAction.create("other_tool")
+
+    def test_s_contract_failure_prevents_physical_execution(self):
+        """K9. Malformed request fails at construction time before physical execution can occur."""
+        executed = [False]
+        def handler():
+            executed[0] = True
+            return "should_not_run"
+
+        action = AgentAction.create("tool_a")
+        tool_def = ToolDefinition(name="tool_b", description="mismatched")
+
+        with self.assertRaises(ValueError):
+            ApprovedExecutionRequest(action=action, definition=tool_def, handler=handler)
+
+        self.assertFalse(executed[0], "Physical execution handler must never run if contract validation fails!")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -60,6 +60,9 @@ class RuntimeObservation:
         }
 
 
+from ada.tools.definitions import ToolDefinition
+
+
 @dataclass(frozen=True)
 class ApprovedExecutionRequest:
     """
@@ -68,7 +71,26 @@ class ApprovedExecutionRequest:
     in ToolDispatcher and is ready for physical execution by ExecutionRuntime.
     """
     action: AgentAction
-    definition: Any
+    definition: ToolDefinition
     handler: Any
     arguments: Dict[str, Any] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.action, AgentAction):
+            raise TypeError(f"action must be an AgentAction instance, got {type(self.action).__name__}")
+        if not isinstance(self.definition, ToolDefinition):
+            raise TypeError(f"definition must be a ToolDefinition instance, got {type(self.definition).__name__}")
+        if not isinstance(self.arguments, dict):
+            raise TypeError(f"arguments must be a dict, got {type(self.arguments).__name__}")
+        if self.action.tool_name != self.definition.name:
+            raise ValueError(
+                f"Action tool_name '{self.action.tool_name}' does not match definition name '{self.definition.name}'"
+            )
+        # 5. Handler validation
+        is_callable = callable(self.handler)
+        is_executable_obj = hasattr(self.handler, "execute") and callable(getattr(self.handler, "execute"))
+        if not (is_callable or is_executable_obj):
+            raise TypeError(
+                f"ApprovedExecutionRequest handler must be a callable or executable object, got {type(self.handler).__name__ if self.handler is not None else 'None'}"
+            )

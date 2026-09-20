@@ -16,10 +16,19 @@ NetworkMode = Literal["deny", "inherit"]
 class ResourceLimits:
     max_output_chars: int = 20_000
     max_processes: int | None = None
+    max_memory_bytes: int | None = None
 
 
 @dataclass(frozen=True)
 class CommandSpec:
+    """
+    Specification for running external commands via CommandTool / execute_command.
+
+    Physical OS Security Boundaries:
+    - Under SANDBOXED execution, network_mode='deny' is physically enforced at the OS level by AppContainer.
+    - Under HOST_CONTAINED execution, network_mode='deny' is a declarative specification
+      and is NOT physically enforced at the OS level by the HOST_CONTAINED substrate.
+    """
     executable: str
     arguments: tuple[str, ...] = ()
     workspace: Path = Path(".")
@@ -48,6 +57,28 @@ class CommandSpec:
         if timeout_seconds <= 0:
             raise ValueError("Command timeout must be positive")
         return cls(executable, tuple(arguments), workspace.resolve(), dict(environment or {}), timeout_seconds, network_mode, resource_limits or ResourceLimits())
+
+    def to_execution_spec(self, cancellation_signal: Any = None, execution_mode: Any = None) -> Any:
+        from ada.tools.execution.sandbox_manager import ExecutionSpec
+        from ada.tools.execution.sandbox import NetworkMode as SBNetworkMode
+        from ada.tools.execution.types import ExecutionMode as ExecMode
+
+        net_mode = SBNetworkMode.DENY if self.network_mode == "deny" else SBNetworkMode.ALLOW_INTERNET
+        ex_mode = execution_mode if execution_mode is not None else ExecMode.SANDBOXED
+
+        return ExecutionSpec(
+            executable=self.executable,
+            arguments=self.arguments,
+            cwd=self.workspace,
+            env=self.environment,
+            timeout_seconds=self.timeout_seconds,
+            max_output_chars=self.resource_limits.max_output_chars,
+            network_mode=net_mode,
+            max_processes=self.resource_limits.max_processes,
+            max_memory_bytes=self.resource_limits.max_memory_bytes,
+            execution_mode=ex_mode,
+            cancellation_signal=cancellation_signal,
+        )
 
 
 class CommandPolicyError(PermissionError):
@@ -125,6 +156,15 @@ def validate_command_spec(spec: CommandSpec) -> None:
 
 
 def execute_command(spec: CommandSpec, cancellation_signal= None) -> tuple[int, str, bool, int]:
+    """
+    Executes an approved command using SandboxManager execution substrate.
+    Determines execution_mode (SANDBOXED vs HOST_CONTAINED) based on executable origin.
+
+    Substrate Contract:
+    - Python host tools execute in HOST_CONTAINED mode under Win32 Job Object limits.
+    - Generic tools execute in SANDBOXED mode under AppContainer + Job Object isolation.
+    - NetworkMode.DENY is NOT physically enforced at the OS level when executing in HOST_CONTAINED mode.
+    """
     import subprocess
     import time
 
@@ -136,14 +176,16 @@ def execute_command(spec: CommandSpec, cancellation_signal= None) -> tuple[int, 
         from ada.tools.execution.sandbox_manager import SandboxManager, ExecutionSpec
         from ada.tools.execution.sandbox import NetworkMode
 
+        from ada.tools.execution.types import ExecutionMode
+
         net_mode = NetworkMode.DENY if spec.network_mode == "deny" else NetworkMode.ALLOW_INTERNET
 
-        sb_enabled = True
+        exec_mode = ExecutionMode.SANDBOXED
         try:
             p_exec = Path(executable).resolve()
             p_prefix = Path(sys.prefix).resolve()
             if p_exec == p_prefix or p_prefix in p_exec.parents:
-                sb_enabled = False
+                exec_mode = ExecutionMode.HOST_CONTAINED
         except Exception:
             pass
 
@@ -156,7 +198,7 @@ def execute_command(spec: CommandSpec, cancellation_signal= None) -> tuple[int, 
             max_output_chars=spec.resource_limits.max_output_chars,
             network_mode=net_mode,
             max_processes=spec.resource_limits.max_processes,
-            sandbox_enabled=sb_enabled,
+            execution_mode=exec_mode,
         )
 
         manager = SandboxManager()

@@ -94,9 +94,20 @@ class GitTool:
         return completed.stdout.strip() if completed.returncode == 0 and completed.stdout.strip() else "(detached)"
 
     def _run_process(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+        """
+        Executes git executable under HOST_CONTAINED mode with Win32 Job Object limits.
+
+        Substrate Contract Note:
+        - Git operates in HOST_CONTAINED mode because Windows Git dependencies (DLLs in Program Files)
+          cannot run inside AppContainer without system-wide ACL modifications.
+        - NetworkMode.DENY specified in ExecutionSpec is a declarative requirement and is NOT
+          physically enforced at the OS level by the HOST_CONTAINED substrate.
+        """
         if sys.platform == "win32":
             from ada.tools.execution.sandbox_manager import SandboxManager, ExecutionSpec
             from ada.tools.execution.sandbox import NetworkMode
+
+            from ada.tools.execution.types import ExecutionMode
 
             git_executable = shutil.which("git")
             if not git_executable:
@@ -113,7 +124,7 @@ class GitTool:
                     timeout_seconds=self.timeout,
                     max_output_chars=self.max_output_chars,
                     network_mode=NetworkMode.DENY,
-                    sandbox_enabled=False,
+                    execution_mode=ExecutionMode.HOST_CONTAINED,
                 )
                 manager = SandboxManager()
                 res = manager.execute(exec_spec)

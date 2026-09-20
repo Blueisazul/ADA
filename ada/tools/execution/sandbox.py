@@ -71,23 +71,44 @@ class SandboxStartupError(SandboxError):
     """Raised when preparing STARTUPINFOEX or ProcThreadAttributeList fails."""
 
 
+from ada.tools.execution.types import ExecutionMode
+
+
 @dataclass(frozen=True)
-class SandboxPolicy:
-    """Configuration policy governing AppContainer execution boundaries."""
-    enabled: bool = True
+class IsolationProfile:
+    """
+    Canonical policy governing physical OS process execution containment boundaries.
+
+    Physical OS Security Boundaries:
+    - SANDBOXED: AppContainer profile + Win32 Job Object (OS network isolation physically enforced).
+    - HOST_CONTAINED: Host user token + Win32 Job Object (Job Object limits enforced;
+      NetworkMode.DENY is NOT physically enforced at the OS level).
+    """
+    workspace_root: Path = Path("workspace")
     network_mode: NetworkMode | str = NetworkMode.DENY
-    workspace_path: Path = Path("workspace")
+    execution_mode: ExecutionMode | str = ExecutionMode.SANDBOXED
 
-    def __post_init__(self) -> None:
-        # Validate network mode
-        mode = NetworkMode.from_str(self.network_mode)
-        object.__setattr__(self, "network_mode", mode)
+    def __init__(
+        self,
+        workspace_root: Path | str | None = None,
+        network_mode: NetworkMode | str = NetworkMode.DENY,
+        execution_mode: ExecutionMode | str = ExecutionMode.SANDBOXED,
+        # Backward compatibility parameter for workspace path alias
+        workspace_path: Path | str | None = None,
+    ) -> None:
+        ws = workspace_path if workspace_path is not None else (workspace_root if workspace_root is not None else Path("workspace"))
 
-        # Validate workspace_path
-        if not self.workspace_path:
+        # Validate network_mode
+        mode = NetworkMode.from_str(network_mode)
+
+        # Validate execution_mode
+        ex_mode = ExecutionMode.from_str(execution_mode)
+
+        # Validate workspace_root
+        if not ws:
             raise SandboxConfigurationError("workspace_path cannot be empty")
 
-        resolved_ws = Path(self.workspace_path).resolve()
+        resolved_ws = Path(ws).resolve()
 
         if resolved_ws.is_file():
             raise SandboxConfigurationError(
@@ -105,7 +126,21 @@ class SandboxPolicy:
                 f"workspace_path cannot be a drive root ({resolved_ws})"
             )
 
-        object.__setattr__(self, "workspace_path", resolved_ws)
+        object.__setattr__(self, "workspace_root", resolved_ws)
+        object.__setattr__(self, "network_mode", mode)
+        object.__setattr__(self, "execution_mode", ex_mode)
+
+    @property
+    def enabled(self) -> bool:
+        return self.execution_mode == ExecutionMode.SANDBOXED
+
+    @property
+    def workspace_path(self) -> Path:
+        return self.workspace_root
+
+
+# Backward-compatibility alias
+SandboxPolicy = IsolationProfile
 
 
 # Win32 Structures

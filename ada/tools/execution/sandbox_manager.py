@@ -29,9 +29,22 @@ from ada.tools.execution.sandbox import (
 logger = logging.getLogger(__name__)
 
 
+from ada.tools.execution.types import ExecutionMode
+from ada.tools.execution.sandbox import IsolationProfile
+
+
 @dataclass(frozen=True)
 class ExecutionSpec:
-    """Unified specification for external process execution."""
+    """
+    Unified physical execution specification for external process execution.
+
+    Physical OS Security Boundaries:
+    - execution_mode=SANDBOXED: Physical OS isolation via AppContainer + Win32 Job Object.
+      NetworkMode.DENY is physically enforced by OS capability SID revocation.
+    - execution_mode=HOST_CONTAINED: Physical process containment via Win32 Job Object.
+      NetworkMode.DENY is a declarative specification and is NOT physically enforced
+      at the OS level by the HOST_CONTAINED substrate.
+    """
 
     executable: str
     arguments: tuple[str, ...] = ()
@@ -41,24 +54,56 @@ class ExecutionSpec:
     max_output_chars: int = 20_000
     network_mode: NetworkMode | str = NetworkMode.DENY
     max_processes: int | None = None
-    sandbox_enabled: bool = True
+    max_memory_bytes: int | None = None
+    execution_mode: ExecutionMode | str = ExecutionMode.SANDBOXED
+    cancellation_signal: Any = None
 
-    def __post_init__(self) -> None:
-        if not self.executable:
+    def __init__(
+        self,
+        executable: str,
+        arguments: tuple[str, ...] | list[str] = (),
+        cwd: Path | str = Path("workspace"),
+        env: dict[str, str] | None = None,
+        timeout_seconds: float = 30.0,
+        max_output_chars: int = 20_000,
+        network_mode: NetworkMode | str = NetworkMode.DENY,
+        max_processes: int | None = None,
+        max_memory_bytes: int | None = None,
+        execution_mode: ExecutionMode | str = ExecutionMode.SANDBOXED,
+        cancellation_signal: Any = None,
+    ) -> None:
+        if not executable:
             raise ValueError("Executable path cannot be empty")
-        if self.timeout_seconds <= 0:
+        if timeout_seconds <= 0:
             raise ValueError("Timeout seconds must be positive (> 0)")
-        if self.max_output_chars <= 0:
+        if max_output_chars <= 0:
             raise ValueError("Max output chars must be positive (> 0)")
 
-        # Ensure network_mode is valid NetworkMode enum
-        mode = NetworkMode.from_str(self.network_mode)
+        mode = NetworkMode.from_str(network_mode)
+        ex_mode = ExecutionMode.from_str(execution_mode)
+
+        object.__setattr__(self, "executable", executable)
+        object.__setattr__(self, "arguments", tuple(arguments))
+        object.__setattr__(self, "cwd", Path(cwd).resolve())
+        object.__setattr__(self, "env", env)
+        object.__setattr__(self, "timeout_seconds", timeout_seconds)
+        object.__setattr__(self, "max_output_chars", max_output_chars)
         object.__setattr__(self, "network_mode", mode)
-        object.__setattr__(self, "cwd", Path(self.cwd).resolve())
+        object.__setattr__(self, "max_processes", max_processes)
+        object.__setattr__(self, "max_memory_bytes", max_memory_bytes)
+        object.__setattr__(self, "execution_mode", ex_mode)
+        object.__setattr__(self, "cancellation_signal", cancellation_signal)
+
+    @property
+    def sandbox_enabled(self) -> bool:
+        return self.execution_mode == ExecutionMode.SANDBOXED
 
 
 class SandboxManager:
-    """High-level manager coordinating AppContainerSandbox, ACL grants, and Win32JobManager."""
+    """
+    High-level manager coordinating AppContainerSandbox, ACL grants, and Win32JobManager.
+    Implements the ExecutionSubstrate protocol for physical OS process execution.
+    """
 
     def __init__(self, default_workspace: Path | None = None) -> None:
         self._default_workspace = Path(default_workspace).resolve() if default_workspace else None
@@ -67,25 +112,33 @@ class SandboxManager:
         """
         Executes an external process under combined AppContainer and Job Object confinement on Windows.
         Maintains strict fail-closed guarantees across all stages.
+
+        Substrate Security Contract:
+        - SANDBOXED mode physically applies AppContainer profile (including OS network capability revocation).
+        - HOST_CONTAINED mode physically applies Win32 Job Object limits (memory, process count, timeout).
+          NetworkMode.DENY is NOT physically enforced at the OS level by the HOST_CONTAINED substrate.
         """
         if sys.platform != "win32":
             raise NotImplementedError("SandboxManager OS-level isolation is Windows-specific")
 
-        # 1. Construct SandboxPolicy
-        policy = SandboxPolicy(
-            enabled=spec.sandbox_enabled,
+        canc_sig = cancellation_signal if cancellation_signal is not None else spec.cancellation_signal
+
+        # 1. Construct IsolationProfile (SandboxPolicy)
+        profile = IsolationProfile(
+            execution_mode=spec.execution_mode,
             network_mode=spec.network_mode,
-            workspace_path=spec.cwd,
+            workspace_root=spec.cwd,
         )
 
         # 2. Setup JobLimits
         limits = JobLimits(
             kill_on_close=True,
             max_processes=spec.max_processes,
+            max_memory_bytes=spec.max_memory_bytes,
         )
 
         # 3. Setup AppContainerSandbox
-        sandbox = AppContainerSandbox(policy=policy) if spec.sandbox_enabled else None
+        sandbox = AppContainerSandbox(policy=profile) if profile.enabled else None
         ace_granted = False
         sid_str = None
 
@@ -115,7 +168,7 @@ class SandboxManager:
                     timeout_seconds=spec.timeout_seconds,
                     max_output_chars=spec.max_output_chars,
                     sandbox=sandbox,
-                    cancellation_signal=cancellation_signal,
+                    cancellation_signal=canc_sig,
                 )
 
         finally:
@@ -146,10 +199,10 @@ class SandboxManager:
         max_output_chars: int = 20_000,
         network_mode: NetworkMode | str = NetworkMode.DENY,
         max_processes: int | None = None,
-        sandbox_enabled: bool = True,
+        execution_mode: ExecutionMode | str = ExecutionMode.SANDBOXED,
         cancellation_signal: Any = None,
     ) -> JobExecutionResult:
-        """Convenience method for executing a sandboxed command."""
+        """Convenience method for executing a sandboxed or host_contained command."""
         spec = ExecutionSpec(
             executable=executable,
             arguments=tuple(arguments),
@@ -159,7 +212,7 @@ class SandboxManager:
             max_output_chars=max_output_chars,
             network_mode=network_mode,
             max_processes=max_processes,
-            sandbox_enabled=sandbox_enabled,
+            execution_mode=execution_mode,
         )
         manager = cls()
         return manager.execute(spec, cancellation_signal=cancellation_signal)

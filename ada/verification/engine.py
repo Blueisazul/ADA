@@ -9,13 +9,16 @@ from datetime import datetime, timezone
 from enum import Enum
 import hashlib
 from pathlib import Path
+import shutil
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Union
 
 from ada.core.models import Project, Task
 from ada.security.policy import PathPolicy
-from ada.execution.sandbox import AppContainerSandbox, CommandSpec, TaskExecutor, TaskExecutionResult
+from ada.tools.execution.sandbox_manager import ExecutionSpec, SandboxManager
+from ada.tools.execution.sandbox import NetworkMode
+from ada.tools.execution.types import ExecutionMode
 from ada.checkpoint.git_backend import compute_sha256
 
 class VerificationStatus(str, Enum):
@@ -130,12 +133,27 @@ class CommandCheck(BaseVerificationCheck):
     def run(self, project: Project, task: Task) -> VerificationCheckResult:
         try:
             ws = Path(project.workspace).resolve()
-            sandbox = AppContainerSandbox(ws)
-            spec = CommandSpec.create(executable=self.command[0], arguments=self.command[1:], workspace=ws)
-            exit_code, stdout, stderr, timed_out, cancelled = sandbox.execute_command(spec)
+            exe = shutil.which(self.command[0]) or self.command[0]
+            spec = ExecutionSpec(
+                executable=exe,
+                arguments=tuple(self.command[1:]),
+                cwd=ws,
+                execution_mode=ExecutionMode.HOST_CONTAINED,
+                network_mode=NetworkMode.DENY,
+                max_output_chars=20_000,
+            )
+            manager = SandboxManager()
+            result = manager.execute(spec)
 
-            passed = (exit_code == 0 and not timed_out and not cancelled)
-            details = f"Verification command exit code 0" if passed else f"Verification command failed (exit_code={exit_code}, error={stderr or stdout})"
+            passed = (result.exit_code == 0 and not result.timed_out and not result.cancelled)
+            if passed:
+                details = "Verification command exit code 0"
+            elif result.timed_out:
+                details = f"Verification command failed (timed_out=True, error={result.stderr or result.stdout})"
+            elif result.cancelled:
+                details = f"Verification command failed (cancelled=True, error={result.stderr or result.stdout})"
+            else:
+                details = f"Verification command failed (exit_code={result.exit_code}, error={result.stderr or result.stdout})"
         except Exception as ex:
             passed = False
             details = f"Command check execution error: {ex}"

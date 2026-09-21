@@ -386,3 +386,122 @@ class TestDeterministicMutationAndSyntaxChecks(unittest.TestCase):
         self.assertTrue(res.passed)
         self.assertEqual(res.status, VerificationStatus.PASSED)
         self.assertIn("is syntactically valid Python", res.checks[0].details)
+
+
+from unittest.mock import patch, MagicMock
+from ada.tools.execution.job import JobExecutionResult
+from ada.tools.execution.types import ExecutionStatus, ExecutionMode
+from ada.tools.execution.sandbox import NetworkMode
+
+class TestCommandCheckExecutionSubstrate(unittest.TestCase):
+    """
+    E.2-B.1: Unit tests for CommandCheck migrated to canonical ExecutionSubstrate (SandboxManager).
+    Validates result semantics (success, exit_code != 0, timeout, cancellation, setup/spawn error, workspace, output limit).
+    """
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.project = Project("CommandCheck Substrate Proj", workspace=self.temp_dir)
+        self.engine = VerificationEngine()
+        self.task = self.project.add_task("CommandCheck Task")
+
+    def test_1_successful_command(self):
+        """1. Successful command: exit_code=0, timed_out=False, cancelled=False -> passed=True."""
+        check = CommandCheck(["python", "-c", "import sys; sys.exit(0)"])
+        res = self.engine.verify(self.project, self.task, spec=VerificationSpec([check]))
+        self.assertTrue(res.passed)
+        self.assertEqual(res.status, VerificationStatus.PASSED)
+        self.assertIn("exit code 0", res.checks[0].details)
+
+    def test_2_failed_command(self):
+        """2. Failed command: exit_code != 0, status=COMPLETED -> passed=False."""
+        check = CommandCheck(["python", "-c", "import sys; sys.stderr.write('err_msg'); sys.exit(2)"])
+        res = self.engine.verify(self.project, self.task, spec=VerificationSpec([check]))
+        self.assertFalse(res.passed)
+        self.assertEqual(res.status, VerificationStatus.FAILED)
+        self.assertIn("exit_code=2", res.checks[0].details)
+        self.assertIn("err_msg", res.checks[0].details)
+
+    def test_3_timeout_command(self):
+        """3. Timeout: timed_out=True -> passed=False (does not rely on exit_code == 1)."""
+        mock_result = JobExecutionResult(
+            exit_code=1,
+            stdout="",
+            stderr="Timeout occurred",
+            timed_out=True,
+            output_truncated=False,
+            duration_ms=30000,
+            cancelled=False,
+        )
+        with patch("ada.verification.engine.SandboxManager") as mock_mgr_cls:
+            mock_mgr = MagicMock()
+            mock_mgr.execute.return_value = mock_result
+            mock_mgr_cls.return_value = mock_mgr
+
+            check = CommandCheck(["python", "-c", "import time; time.sleep(60)"])
+            res = self.engine.verify(self.project, self.task, spec=VerificationSpec([check]))
+            self.assertFalse(res.passed)
+            self.assertEqual(res.status, VerificationStatus.FAILED)
+            self.assertIn("timed_out=True", res.checks[0].details)
+
+    def test_4_cancellation_command(self):
+        """4. Cancellation: cancelled=True -> passed=False (does not rely on exit_code == 1)."""
+        mock_result = JobExecutionResult(
+            exit_code=1,
+            stdout="",
+            stderr="Cancelled by signal",
+            timed_out=False,
+            output_truncated=False,
+            duration_ms=500,
+            cancelled=True,
+        )
+        with patch("ada.verification.engine.SandboxManager") as mock_mgr_cls:
+            mock_mgr = MagicMock()
+            mock_mgr.execute.return_value = mock_result
+            mock_mgr_cls.return_value = mock_mgr
+
+            check = CommandCheck(["python", "-c", "import time; time.sleep(60)"])
+            res = self.engine.verify(self.project, self.task, spec=VerificationSpec([check]))
+            self.assertFalse(res.passed)
+            self.assertEqual(res.status, VerificationStatus.FAILED)
+            self.assertIn("cancelled=True", res.checks[0].details)
+
+    def test_5_setup_spawn_exception(self):
+        """5. Setup/spawn exception: Substrate exception -> passed=False without inventing exit_code."""
+        with patch("ada.verification.engine.SandboxManager") as mock_mgr_cls:
+            mock_mgr = MagicMock()
+            mock_mgr.execute.side_effect = RuntimeError("Spawn failed: Binary corrupted")
+            mock_mgr_cls.return_value = mock_mgr
+
+            check = CommandCheck(["corrupted_binary"])
+            res = self.engine.verify(self.project, self.task, spec=VerificationSpec([check]))
+            self.assertFalse(res.passed)
+            self.assertEqual(res.status, VerificationStatus.FAILED)
+            self.assertIn("Command check execution error: Spawn failed: Binary corrupted", res.checks[0].details)
+
+    def test_6_workspace_and_spec_parameters(self):
+        """6. Workspace and ExecutionSpec parameters: cwd resolved, HOST_CONTAINED, DENY, max_output_chars=20000."""
+        with patch("ada.verification.engine.SandboxManager") as mock_mgr_cls:
+            mock_mgr = MagicMock()
+            mock_mgr.execute.return_value = JobExecutionResult(
+                exit_code=0, stdout="ok", stderr="", timed_out=False, output_truncated=False, duration_ms=10, cancelled=False
+            )
+            mock_mgr_cls.return_value = mock_mgr
+
+            check = CommandCheck(["python", "--version"])
+            res = self.engine.verify(self.project, self.task, spec=VerificationSpec([check]))
+
+            self.assertTrue(res.passed)
+            mock_mgr.execute.assert_called_once()
+            exec_spec = mock_mgr.execute.call_args[0][0]
+            self.assertEqual(exec_spec.cwd, Path(self.temp_dir).resolve())
+            self.assertEqual(exec_spec.execution_mode, ExecutionMode.HOST_CONTAINED)
+            self.assertEqual(exec_spec.network_mode, NetworkMode.DENY)
+            self.assertEqual(exec_spec.max_output_chars, 20_000)
+
+    def test_7_output_details_available(self):
+        """7. Output: stdout/stderr available to build result details within 20,000 char contract."""
+        check = CommandCheck(["python", "-c", "import sys; sys.stdout.write('stdout log output'); sys.exit(1)"])
+        res = self.engine.verify(self.project, self.task, spec=VerificationSpec([check]))
+        self.assertFalse(res.passed)
+        self.assertIn("stdout log output", res.checks[0].details)

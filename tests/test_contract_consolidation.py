@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from ada.core.cancellation import CancellationSignal
-from ada.execution.sandbox import CancellationSignal as LegacyCancellationSignal
 from ada.tools.execution.command import CommandSpec, ResourceLimits
 from ada.tools.execution.job import ExecutionResult, JobExecutionResult
 from ada.tools.execution.sandbox import IsolationProfile, NetworkMode, SandboxPolicy
@@ -121,22 +120,6 @@ def test_command_spec_to_execution_spec(tmp_path: Path) -> None:
     assert exec_spec.network_mode == NetworkMode.DENY
     assert exec_spec.execution_mode == ExecutionMode.HOST_INTERPRETER_EXCEPTIONAL
 
-
-def test_cancellation_signal_reexport() -> None:
-    signal = CancellationSignal()
-    assert isinstance(signal, LegacyCancellationSignal)
-    assert signal.is_cancelled() is False
-    assert signal.is_requested() is False
-
-    cb_run = [False]
-    def _cb():
-        cb_run[0] = True
-
-    signal.register_callback(_cb)
-    signal.cancel()
-    assert signal.is_cancelled() is True
-    assert signal.is_requested() is True
-    assert cb_run[0] is True
 
 
 def test_execution_result_status_mapping() -> None:

@@ -734,3 +734,120 @@ def test_23_empty_scope_fail_closed_semantics(workspace_path: Path):
         authorized_scope=None, target_paths=("src/main.py",),
     )
     assert engine.evaluate(ctx_8).verdict == PolicyVerdict.ALLOW
+
+
+def test_24_a23_new_revision_receives_new_scope(workspace_path: Path):
+    """Test 24 (A.2.3-A): Replan produces new revision and PlanValidator authorizes new scope for revision N+1."""
+    intent = ExecutionIntent.direct_execution(target_paths=("src/main.py", "src/helper.py"))
+    validator = PlanValidator(workspace=workspace_path)
+    plan_rev0 = StructuredPlan.create(
+        goal="Goal",
+        steps=[PlanStep(id="s1", objective="Obj1", allowed_tools=["read_files"], affected_paths=["src/main.py"], verification_criteria=["Verified"])],
+    )
+    scope_rev0 = validator.authorize(plan_rev0, intent=intent)
+    assert scope_rev0.plan_revision == 0
+    assert scope_rev0.plan_id == plan_rev0.plan_id
+    assert scope_rev0.intent_id == intent.intent_id
+
+    # Simulate replan creating plan_rev1 (revision=1)
+    plan_rev1 = StructuredPlan(
+        plan_id=plan_rev0.plan_id,
+        goal=plan_rev0.goal,
+        steps=[PlanStep(id="s1_rev", objective="Obj1 rev", allowed_tools=["read_files", "search"], affected_paths=["src/helper.py"], verification_criteria=["Verified"])],
+        revision=1,
+    )
+    scope_rev1 = validator.authorize(plan_rev1, intent=intent)
+    assert scope_rev1.plan_revision == 1
+    assert scope_rev1.plan_id == plan_rev0.plan_id
+    assert scope_rev1.intent_id == intent.intent_id
+    assert "search" in scope_rev1.authorized_tools
+    assert "src/helper.py" in scope_rev1.authorized_paths
+
+
+def test_25_a23_old_scope_cannot_authorize_new_revision(workspace_path: Path):
+    """Test 25 (A.2.3-A): PolicyEngine DENIES execution when context has plan_revision N+1 but scope is revision N."""
+    engine = PolicyEngine()
+    intent = ExecutionIntent.direct_execution(target_paths=("src/main.py",))
+    validator = PlanValidator(workspace=workspace_path)
+    plan_rev0 = StructuredPlan.create(
+        goal="Goal",
+        steps=[PlanStep(id="s1", objective="Obj", allowed_tools=["read_files"], affected_paths=["src/main.py"], verification_criteria=["Verified"])],
+    )
+    scope_rev0 = validator.authorize(plan_rev0, intent=intent)
+
+    # Dispatch attempt for revision 1 using scope_rev0 (revision 0) -> DENY
+    ctx = PolicyEvaluationContext(
+        session_id="s1",
+        active_mode="CODE",
+        workspace_root=workspace_path,
+        action_name="read_files",
+        is_planned_step=True,
+        intent_id=intent.intent_id,
+        plan_id=plan_rev0.plan_id,
+        plan_revision=1,  # New revision!
+        authorized_scope=scope_rev0,  # Old scope (revision 0)
+        target_paths=("src/main.py",),
+    )
+    decision = engine.evaluate(ctx)
+    assert decision.verdict == PolicyVerdict.DENY
+    assert "plan_revision" in decision.reason
+
+
+def test_26_a23_new_scope_can_authorize_new_revision(workspace_path: Path):
+    """Test 26 (A.2.3-A): PolicyEngine ALLOWS execution when new scope matching revision N+1 is provided."""
+    engine = PolicyEngine()
+    intent = ExecutionIntent.direct_execution(target_paths=("src/main.py",))
+    validator = PlanValidator(workspace=workspace_path)
+    plan_rev1 = StructuredPlan(
+        plan_id="p100",
+        goal="Goal",
+        steps=[PlanStep(id="s1", objective="Obj", allowed_tools=["read_files"], affected_paths=["src/main.py"], verification_criteria=["Verified"])],
+        revision=1,
+    )
+    scope_rev1 = validator.authorize(plan_rev1, intent=intent)
+
+    ctx = PolicyEvaluationContext(
+        session_id="s1",
+        active_mode="CODE",
+        workspace_root=workspace_path,
+        action_name="read_files",
+        is_planned_step=True,
+        intent_id=intent.intent_id,
+        plan_id="p100",
+        plan_revision=1,  # Matches scope_rev1!
+        authorized_scope=scope_rev1,
+        target_paths=("src/main.py",),
+    )
+    decision = engine.evaluate(ctx)
+    assert decision.verdict == PolicyVerdict.ALLOW
+
+
+def test_27_a23_intent_ceiling_remains_enforced(workspace_path: Path):
+    """Test 27 (A.2.3-A): Replan attempting to exceed ExecutionIntent target_paths or tools is rejected by PlanValidator."""
+    intent = ExecutionIntent.direct_execution(target_paths=("src/allowed.py",))
+    validator = PlanValidator(workspace=workspace_path)
+
+    plan_violating = StructuredPlan(
+        plan_id="p101",
+        goal="Violating replan",
+        steps=[PlanStep(id="s1", objective="Obj", allowed_tools=["read_files"], affected_paths=["etc/shadow"], verification_criteria=["Verified"])],
+        revision=1,
+    )
+    with pytest.raises(PlanValidationError) as exc_info:
+        validator.authorize(plan_violating, intent=intent)
+    assert "outside ExecutionIntent target_paths" in str(exc_info.value)
+
+
+def test_28_a23_failed_authorization_retains_no_valid_scope(workspace_path: Path):
+    """Test 28 (A.2.3-A): If PlanValidator authorization fails for revised plan, no scope is produced for the new revision."""
+    intent = ExecutionIntent.analysis_only(target_paths=("src/main.py",))  # read_only=True
+    validator = PlanValidator(workspace=workspace_path)
+
+    plan_mutating_replan = StructuredPlan(
+        plan_id="p102",
+        goal="Mutating replan in read-only intent",
+        steps=[PlanStep(id="s1", objective="Obj", allowed_tools=["apply_patch"], affected_paths=["src/main.py"], verification_criteria=["Verified"])],
+        revision=1,
+    )
+    with pytest.raises(PlanValidationError):
+        validator.authorize(plan_mutating_replan, intent=intent)

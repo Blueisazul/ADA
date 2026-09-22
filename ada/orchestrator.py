@@ -542,33 +542,55 @@ class PlanDrivenOrchestrator:
 
         # 2. MOMENTO DE FIJACIÓN
         # Calcular el techo autorizado inmutable al iniciar la ejecución del plan aprobado.
-        ws = getattr(self, "workspace", None)
-        if execution_intent and execution_intent.target_paths:
-            intent_target_paths = frozenset(
-                safe_normalize_plan_path(p, ws) for p in execution_intent.target_paths if safe_normalize_plan_path(p, ws)
-            )
-            plan_paths = frozenset(
-                safe_normalize_plan_path(p, ws) for p in current_plan.affected_paths if safe_normalize_plan_path(p, ws)
-            )
-            init_auth_paths = plan_paths if plan_paths else intent_target_paths
+        if self.validator and hasattr(self.validator, "authorize"):
+            try:
+                active_scope = self.validator.authorize(current_plan, intent=execution_intent)
+            except Exception as auth_err:
+                current_plan.state = PlanState.CANCELLED
+                reason = "INTENT_SCOPE_VIOLATION"
+                current_plan.metadata["cancellation_reason"] = reason
+                self._emit(EventType.STATE_CHANGE, session_id, {
+                    "plan_state": current_plan.state.value,
+                    "plan_id": current_plan.plan_id,
+                    "reason": reason,
+                })
+                return OrchestratorResult(
+                    success=False,
+                    status=PlanState.CANCELLED,
+                    summary=f"Plan execution cancelled: initial plan authorization failed ({auth_err}).",
+                    executed_plan=current_plan,
+                    step_results={},
+                    revisions_count=0,
+                    cancellation_reason=reason,
+                )
         else:
-            init_auth_paths = frozenset(
-                safe_normalize_plan_path(p, ws) for p in current_plan.affected_paths if safe_normalize_plan_path(p, ws)
+            ws = getattr(self, "workspace", None)
+            if execution_intent and execution_intent.target_paths:
+                intent_target_paths = frozenset(
+                    safe_normalize_plan_path(p, ws) for p in execution_intent.target_paths if safe_normalize_plan_path(p, ws)
+                )
+                plan_paths = frozenset(
+                    safe_normalize_plan_path(p, ws) for p in current_plan.affected_paths if safe_normalize_plan_path(p, ws)
+                )
+                init_auth_paths = plan_paths if plan_paths else intent_target_paths
+            else:
+                init_auth_paths = frozenset(
+                    safe_normalize_plan_path(p, ws) for p in current_plan.affected_paths if safe_normalize_plan_path(p, ws)
+                )
+
+            init_mutating_tools = frozenset(
+                tool
+                for step in current_plan.steps
+                for tool in step.allowed_tools
+                if is_mutating_tool(tool)
             )
 
-        init_mutating_tools = frozenset(
-            tool
-            for step in current_plan.steps
-            for tool in step.allowed_tools
-            if is_mutating_tool(tool)
-        )
-
-        active_scope = PlanAuthorizedScope(
-            authorized_paths=init_auth_paths,
-            authorized_mutating_tools=init_mutating_tools,
-            initial_request_id=current_plan.metadata.get("approval_request_id", ""),
-            plan_id=current_plan.plan_id,
-        )
+            active_scope = PlanAuthorizedScope(
+                authorized_paths=init_auth_paths,
+                authorized_mutating_tools=init_mutating_tools,
+                initial_request_id=current_plan.metadata.get("approval_request_id", ""),
+                plan_id=current_plan.plan_id,
+            )
 
         current_plan.state = PlanState.RUNNING
         self._emit(EventType.STATE_CHANGE, session_id, {
@@ -773,7 +795,10 @@ class PlanDrivenOrchestrator:
         )
 
         excess_paths = candidate_scope - authorized_scope.authorized_paths
-        excess_mutating_tools = candidate_mutating_tools - authorized_scope.authorized_mutating_tools
+        auth_mutating = getattr(authorized_scope, "authorized_mutating_tools", None)
+        if auth_mutating is None:
+            auth_mutating = getattr(authorized_scope, "authorized_tools", frozenset())
+        excess_mutating_tools = candidate_mutating_tools - auth_mutating
 
         is_contained = (len(excess_paths) == 0 and len(excess_mutating_tools) == 0)
         return is_contained, set(excess_paths), set(excess_mutating_tools)
@@ -867,13 +892,29 @@ class PlanDrivenOrchestrator:
             )
 
         if is_contained:
-            # Replan within scope -> Continúa en RUNNING sin nueva aprobación
+            # Replan within scope -> Re-authorize revised plan to mint a NEW AuthorizedPlanScope for revision N+1
+            if self.validator and hasattr(self.validator, "authorize"):
+                try:
+                    new_revised_scope = self.validator.authorize(revised, intent=execution_intent)
+                except Exception as auth_err:
+                    revised.state = PlanState.CANCELLED
+                    reason_str = "INTENT_SCOPE_VIOLATION"
+                    revised.metadata["cancellation_reason"] = reason_str
+                    self._emit(EventType.STATE_CHANGE, session_id, {
+                        "plan_state": revised.state.value,
+                        "plan_id": revised.plan_id,
+                        "reason": reason_str,
+                    })
+                    return revised, active_scope, False
+            else:
+                new_revised_scope = active_scope
+
             revised.state = PlanState.RUNNING
             self._emit(EventType.STATE_CHANGE, session_id, {
                 "plan_state": revised.state.value,
                 "plan_id": revised.plan_id,
             })
-            return revised, active_scope, True
+            return revised, new_revised_scope, True
 
         # 6. Replan fuera de scope -> WAITING_FOR_APPROVAL
         revised.state = PlanState.WAITING_FOR_APPROVAL
@@ -999,12 +1040,26 @@ class PlanDrivenOrchestrator:
             })
             return revised, active_scope, False
 
-        updated_scope = PlanAuthorizedScope(
-            authorized_paths=new_auth_paths,
-            authorized_mutating_tools=new_mutating_tools,
-            initial_request_id=new_req_id,
-            plan_id=revised.plan_id,
-        )
+        if self.validator and hasattr(self.validator, "authorize"):
+            try:
+                updated_scope = self.validator.authorize(revised, intent=execution_intent)
+            except Exception as auth_err:
+                revised.state = PlanState.CANCELLED
+                reason_str = "INTENT_SCOPE_VIOLATION"
+                revised.metadata["cancellation_reason"] = reason_str
+                self._emit(EventType.STATE_CHANGE, session_id, {
+                    "plan_state": revised.state.value,
+                    "plan_id": revised.plan_id,
+                    "reason": reason_str,
+                })
+                return revised, active_scope, False
+        else:
+            updated_scope = PlanAuthorizedScope(
+                authorized_paths=new_auth_paths,
+                authorized_mutating_tools=new_mutating_tools,
+                initial_request_id=new_req_id,
+                plan_id=revised.plan_id,
+            )
 
         revised.state = PlanState.RUNNING
         self._emit(EventType.STATE_CHANGE, session_id, {

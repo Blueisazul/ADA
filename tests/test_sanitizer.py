@@ -2,7 +2,8 @@ import pytest
 
 from ada.security.sanitizer import sanitize_output
 from ada.runtime.process import LocalRuntime
-from ada.runtime.protocol import AgentAction
+from ada.runtime.action import AgentAction, ApprovedExecutionRequest
+from ada.tools.definitions import ToolDefinition
 
 
 def test_sanitize_clean_text():
@@ -59,19 +60,26 @@ def test_sanitize_fail_closed():
 
 
 def test_local_runtime_sanitizes_output_and_errors():
-    class MockDispatcher:
-        def dispatch(self, tool_name, arguments):
-            if tool_name == "leak_secret":
-                return "Output contains api_key=sk-1234567890abcdef12345678"
-            if tool_name == "fail_secret":
-                raise ValueError("Failed with password=super_secret_password_123")
-            return "Normal clean output"
+    runtime = LocalRuntime()
 
-    runtime = LocalRuntime(MockDispatcher())
+    def leak_handler():
+        return "Output contains api_key=sk-1234567890abcdef12345678"
+
+    def fail_handler():
+        raise ValueError("Failed with password=super_secret_password_123")
+
+    def_leak = ToolDefinition(name="leak_secret", description="leak secret")
+    def_fail = ToolDefinition(name="fail_secret", description="fail secret")
 
     # Success with secret
     action1 = AgentAction(action_id="a1", tool_name="leak_secret", arguments={})
-    obs1 = runtime.execute_action(action1)
+    req1 = ApprovedExecutionRequest(
+        action=action1,
+        definition=def_leak,
+        handler=leak_handler,
+        arguments={},
+    )
+    obs1 = runtime.execute_approved(req1)
     assert obs1.success is True
     assert "sk-1234567890abcdef12345678" not in obs1.output
     assert 'api_key="[REDACTED_SECRET]"' in obs1.output
@@ -79,7 +87,14 @@ def test_local_runtime_sanitizes_output_and_errors():
 
     # Failure with secret in error message
     action2 = AgentAction(action_id="a2", tool_name="fail_secret", arguments={})
-    obs2 = runtime.execute_action(action2)
+    req2 = ApprovedExecutionRequest(
+        action=action2,
+        definition=def_fail,
+        handler=fail_handler,
+        arguments={},
+    )
+    obs2 = runtime.execute_approved(req2)
     assert obs2.success is False
     assert "super_secret_password_123" not in obs2.error
     assert 'password="[REDACTED_SECRET]"' in obs2.error
+

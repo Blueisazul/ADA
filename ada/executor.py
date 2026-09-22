@@ -96,8 +96,8 @@ class TaskExecutionResult:
     stdout: str
     stderr: str
     duration_ms: int
-    timed_out: bool
-    output_truncated: bool
+    timed_out: bool = False
+    output_truncated: bool = False
     cancelled: bool = False
     error: Optional[str] = None
     started_at: str = ""

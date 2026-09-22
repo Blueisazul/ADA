@@ -31,7 +31,7 @@ from ada.core.qwen_reasoner import (
     ReasonerUnavailableError,
     StaleModificationError,
 )
-from ada.execution.sandbox import (
+from ada.executor import (
     TaskExecutionRequest,
     TaskExecutionResult,
     TaskExecutor,

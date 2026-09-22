@@ -75,7 +75,7 @@ class TestAppContainerSandboxLifecycle(unittest.TestCase):
 
     def setUp(self) -> None:
         self.test_ws = Path("workspace").resolve()
-        self.policy = SandboxPolicy(enabled=True, network_mode="deny", workspace_path=self.test_ws)
+        self.policy = SandboxPolicy(network_mode="deny", workspace_path=self.test_ws)
 
     def test_lifecycle_and_sid(self) -> None:
         sb = AppContainerSandbox(policy=self.policy)
@@ -122,7 +122,7 @@ class TestAppContainerSandboxLifecycle(unittest.TestCase):
     def test_network_mode_capabilities(self) -> None:
         modes = [NetworkMode.DENY, NetworkMode.ALLOW_INTERNET, NetworkMode.ALLOW_PRIVATE_NETWORK]
         for mode in modes:
-            policy = SandboxPolicy(enabled=True, network_mode=mode, workspace_path=self.test_ws)
+            policy = SandboxPolicy(network_mode=mode, workspace_path=self.test_ws)
             with AppContainerSandbox(policy=policy) as sb:
                 self.assertTrue(sb.is_prepared)
                 if mode == NetworkMode.DENY:

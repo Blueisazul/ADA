@@ -15,7 +15,8 @@ from ada.core.agent_loop import (
     FileModificationRequest,
     DeterministicReasoner,
 )
-from ada.execution.sandbox import TaskExecutor, CommandSpec
+from ada.executor import TaskExecutor
+from ada.tools.execution.command import CommandSpec
 from ada.verification.engine import VerificationEngine, VerificationResult, VerificationStatus
 
 
@@ -76,10 +77,9 @@ if __name__ == '__main__':
             max_iterations=4,
         )
 
-        py_exe = sys.executable
         state, history = loop.run(
             objective="Fix failing test_multiply in calculator.py",
-            initial_command=[py_exe, "-B", "test_calculator.py"],
+            initial_command=["python", "-B", "test_calculator.py"],
         )
 
         self.assertEqual(state, AgentLoopState.COMPLETED)

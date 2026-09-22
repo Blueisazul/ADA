@@ -76,6 +76,19 @@ class JobExecutionResult:
     job_object: bool = True
     cancelled: bool = False
 
+    @property
+    def status(self) -> Any:
+        from ada.tools.execution.types import ExecutionStatus
+        if self.cancelled:
+            return ExecutionStatus.CANCELLED
+        if self.timed_out:
+            return ExecutionStatus.TIMED_OUT
+        return ExecutionStatus.COMPLETED
+
+
+# Canonical alias for physical process execution result
+ExecutionResult = JobExecutionResult
+
 
 # Win32 Constants and Structures (Windows only)
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000

@@ -15,7 +15,8 @@ from ada.core.models import (
     Project, Plan, Task, TaskStatus, TaskPriority, ServiceRequest, ServiceResponse,
     ServiceStatus, ServiceEvent, ServiceEventType
 )
-from ada.execution.sandbox import TaskExecutor, TaskExecutionResult, CancellationSignal
+from ada.executor import TaskExecutor, TaskExecutionResult
+from ada.core.cancellation import CancellationSignal
 from ada.verification.engine import VerificationEngine, VerificationResult, VerificationSpec
 from ada.planner.engine import Planner
 from ada.persistence.store import SQLitePersistenceStore

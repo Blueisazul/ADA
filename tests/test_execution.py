@@ -10,7 +10,8 @@ import time
 import threading
 
 from ada.core.models import Project, TaskStatus
-from ada.execution.sandbox import TaskExecutor, TaskExecutionRequest, CancellationSignal
+from ada.executor import TaskExecutor, TaskExecutionRequest
+from ada.core.cancellation import CancellationSignal
 
 class TestVNextExecution(unittest.TestCase):
     def setUp(self):
@@ -30,7 +31,7 @@ class TestVNextExecution(unittest.TestCase):
     def test_successful_task_execution(self):
         task = self.project.add_task("Echo Task")
         task.set_status(TaskStatus.READY)
-        req = TaskExecutionRequest.create([sys.executable, "-m", "pip", "--version"], cwd=self.temp_dir)
+        req = TaskExecutionRequest.create(["python", "-m", "pip", "--version"], cwd=self.temp_dir)
         res = self.executor.execute(self.project, task, req)
 
         self.assertTrue(res.success)

@@ -11,7 +11,7 @@ import re
 from typing import List, Optional, Set, Tuple
 
 from ada.core.models import AgentIteration
-from ada.execution.sandbox import CancellationSignal
+from ada.core.cancellation import CancellationSignal
 from ada.security.policy import PathPolicy
 
 

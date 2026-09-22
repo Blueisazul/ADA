@@ -33,7 +33,7 @@ class TestSandboxJobIntegration(unittest.TestCase):
 
     def setUp(self) -> None:
         self.test_ws = Path("workspace").resolve()
-        self.policy = SandboxPolicy(enabled=True, network_mode=NetworkMode.DENY, workspace_path=self.test_ws)
+        self.policy = SandboxPolicy(network_mode=NetworkMode.DENY, workspace_path=self.test_ws)
 
     def test_execute_cmd_under_sandbox_and_job(self) -> None:
         """Section 5: Basic execution under AppContainer + Job Object."""

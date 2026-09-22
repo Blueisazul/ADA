@@ -26,11 +26,16 @@ class LocalRuntime(ExecutionRuntime):
     Does NOT make governance decisions (PolicyEngine, ApprovalManager, or CheckpointManager).
     """
 
-    def __init__(self, dispatcher: Optional[Any] = None) -> None:
+    def __init__(self, dispatcher: Optional[Any] = None, substrate: Optional[Any] = None) -> None:
         if dispatcher is not None:
             if not hasattr(dispatcher, "dispatch") or not callable(getattr(dispatcher, "dispatch")):
                 raise TypeError("LocalRuntime requires a valid ToolDispatcher instance if dispatcher is provided")
         self.dispatcher: Optional[Any] = dispatcher
+        if substrate is not None:
+            self.substrate = substrate
+        else:
+            from ada.tools.execution.sandbox_manager import SandboxManager
+            self.substrate = SandboxManager()
 
     def definitions(self) -> List[Dict[str, Any]]:
         """Returns tool definitions from dispatcher registry if available."""
@@ -187,47 +192,3 @@ class LocalRuntime(ExecutionRuntime):
                 metadata=meta if isinstance(meta, dict) else {},
             )
 
-    def execute_action(
-        self,
-        action: AgentAction,
-        cancellation_signal: Optional[Any] = None,
-    ) -> RuntimeObservation:
-        """
-        [DEPRECATED] Compatibility method for executing un-governed AgentActions.
-        Tool execution should be governed by ToolDispatcher and passed to
-        ExecutionRuntime.execute_approved().
-        """
-        warnings.warn(
-            "execute_action is deprecated on LocalRuntime. Tool execution should be governed by "
-            "ToolDispatcher and passed via execute_approved.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        if self.dispatcher is not None:
-            result = self.dispatcher.dispatch(
-                action.tool_name,
-                action.arguments,
-                cancellation_signal=cancellation_signal,
-                return_observation=True,
-                action_id=action.action_id,
-            )
-            if isinstance(result, RuntimeObservation):
-                return result
-
-            start_time = time.monotonic()
-            output_str = str(result) if result is not None else ""
-            clean_output, redacted = sanitize_output(output_str)
-            final_meta: Dict[str, Any] = {"_raw_result": result}
-            if redacted:
-                final_meta["output_sanitized"] = True
-
-            return RuntimeObservation(
-                action_id=action.action_id,
-                tool_name=action.tool_name,
-                success=True,
-                output=clean_output,
-                duration_ms=0.0,
-                metadata=final_meta,
-            )
-        else:
-            raise RuntimeError("LocalRuntime has no configured ToolDispatcher or handler")

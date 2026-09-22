@@ -46,11 +46,11 @@ def test_isolation_profile_evolution(tmp_path: Path) -> None:
 
     # Verify enabled is a derived property and constructor parameter is rejected
     policy_host = SandboxPolicy(
-        execution_mode=ExecutionMode.HOST_INTERPRETER_EXCEPTIONAL,
+        execution_mode=ExecutionMode.HOST_CONTAINED,
         network_mode="allow_internet",
         workspace_path=tmp_path,
     )
-    assert policy_host.execution_mode == ExecutionMode.HOST_INTERPRETER_EXCEPTIONAL
+    assert policy_host.execution_mode == ExecutionMode.HOST_CONTAINED
     assert policy_host.enabled is False
     assert policy_host.network_mode == NetworkMode.ALLOW_INTERNET
     assert policy_host.workspace_root == tmp_path.resolve()
@@ -81,11 +81,11 @@ def test_execution_spec_evolution(tmp_path: Path) -> None:
         network_mode=NetworkMode.DENY,
         max_processes=2,
         max_memory_bytes=128 * 1024 * 1024,
-        execution_mode=ExecutionMode.HOST_INTERPRETER_EXCEPTIONAL,
+        execution_mode=ExecutionMode.HOST_CONTAINED,
         cancellation_signal=signal,
     )
     assert spec.executable == "python.exe"
-    assert spec.execution_mode == ExecutionMode.HOST_INTERPRETER_EXCEPTIONAL
+    assert spec.execution_mode == ExecutionMode.HOST_CONTAINED
     assert spec.sandbox_enabled is False
     assert spec.cancellation_signal is signal
     assert spec.max_memory_bytes == 128 * 1024 * 1024
@@ -108,7 +108,7 @@ def test_command_spec_to_execution_spec(tmp_path: Path) -> None:
         network_mode="deny",
         resource_limits=ResourceLimits(max_output_chars=8_000, max_processes=3, max_memory_bytes=512 * 1024 * 1024),
     )
-    exec_spec = cmd_spec.to_execution_spec(execution_mode=ExecutionMode.HOST_INTERPRETER_EXCEPTIONAL)
+    exec_spec = cmd_spec.to_execution_spec(execution_mode=ExecutionMode.HOST_CONTAINED)
 
     assert exec_spec.executable == "python"
     assert exec_spec.arguments == ("-m", "unittest")
@@ -118,7 +118,7 @@ def test_command_spec_to_execution_spec(tmp_path: Path) -> None:
     assert exec_spec.max_processes == 3
     assert exec_spec.max_memory_bytes == 512 * 1024 * 1024
     assert exec_spec.network_mode == NetworkMode.DENY
-    assert exec_spec.execution_mode == ExecutionMode.HOST_INTERPRETER_EXCEPTIONAL
+    assert exec_spec.execution_mode == ExecutionMode.HOST_CONTAINED
 
 
 

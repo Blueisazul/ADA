@@ -13,7 +13,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ada.core.agent_loop import AgentLoop, AgentLoopState, AgentDecision, AgentDecisionType
 from ada.core.llm_client import OllamaClient
-from ada.execution.sandbox import CancellationSignal, TaskExecutor
+from ada.core.cancellation import CancellationSignal
+from ada.executor import TaskExecutor
 from ada.planning.models import (
     PlanStepState,
     PlanStep,

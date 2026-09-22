@@ -15,6 +15,7 @@ from pathlib import Path
 
 from ada.service.cancellation import CancellationSignal
 from ada.tools.execution.sandbox_manager import SandboxManager, ExecutionSpec
+from ada.tools.execution.types import ExecutionMode
 from ada.tools.execution.sandbox import NetworkMode
 
 
@@ -37,7 +38,7 @@ class TestCancellationPropagation(unittest.TestCase):
             arguments=("-c", "print('hello_ada_05d')"),
             cwd=self.workspace,
             network_mode=NetworkMode.DENY,
-            sandbox_enabled=False,
+            execution_mode=ExecutionMode.HOST_CONTAINED,
         )
         manager = SandboxManager()
         result = manager.execute(spec, cancellation_signal=None)
@@ -64,7 +65,7 @@ class TestCancellationPropagation(unittest.TestCase):
             arguments=("-c", cmd_code),
             cwd=self.workspace,
             network_mode=NetworkMode.DENY,
-            sandbox_enabled=False,
+            execution_mode=ExecutionMode.HOST_CONTAINED,
         )
         manager = SandboxManager()
         result = manager.execute(spec, cancellation_signal=signal)
@@ -88,7 +89,7 @@ class TestCancellationPropagation(unittest.TestCase):
             cwd=self.workspace,
             timeout_seconds=30.0,
             network_mode=NetworkMode.DENY,
-            sandbox_enabled=False,
+            execution_mode=ExecutionMode.HOST_CONTAINED,
         )
 
         import threading
@@ -123,7 +124,7 @@ class TestCancellationPropagation(unittest.TestCase):
             arguments=("-c", "print('done')"),
             cwd=self.workspace,
             network_mode=NetworkMode.DENY,
-            sandbox_enabled=False,
+            execution_mode=ExecutionMode.HOST_CONTAINED,
         )
         manager = SandboxManager()
         result = manager.execute(spec, cancellation_signal=signal)
@@ -151,7 +152,7 @@ class TestCancellationPropagation(unittest.TestCase):
             arguments=("-c", cmd_code),
             cwd=self.workspace,
             network_mode=NetworkMode.DENY,
-            sandbox_enabled=False,
+            execution_mode=ExecutionMode.HOST_CONTAINED,
         )
 
         import threading

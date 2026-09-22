@@ -45,15 +45,6 @@ class DummyRuntime(RuntimeProtocol):
             output=f"Executed {action.tool_name} with {action.arguments}",
         )
 
-    def execute_action(self, action: AgentAction, cancellation_signal=None) -> RuntimeObservation:
-        self.executed_actions.append(action)
-        return RuntimeObservation(
-            action_id=action.action_id,
-            tool_name=action.tool_name,
-            success=True,
-            output=f"Executed {action.tool_name} with {action.arguments}",
-        )
-
 
 class TestAgentRuntimeSeparation(unittest.TestCase):
     """Test suite verifying Agent / Runtime separation boundaries."""
@@ -69,6 +60,14 @@ class TestAgentRuntimeSeparation(unittest.TestCase):
         self.audit = AuditLog(self.workspace / "audit.jsonl")
         self.dispatcher = ToolDispatcher(self.registry, self.policy, self.approvals, self.audit)
 
+    def _setup_dummy_tools(self, dummy_runtime: DummyRuntime, dispatcher: ToolDispatcher):
+        for d in dummy_runtime.definitions():
+            name = d.get("name") if isinstance(d, dict) else str(d)
+            if name and not dispatcher.registry.has(name):
+                dispatcher.registry.register(
+                    Tool(name, "Dummy tool", {}, Capability.READ_FILES, lambda **kw: "dummy_ok")
+                )
+
     def tearDown(self):
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
@@ -81,6 +80,7 @@ class TestAgentRuntimeSeparation(unittest.TestCase):
         ]
         dummy_runtime = DummyRuntime([{"name": "read_files"}])
         loop = AgentLoop(model=mock_model, workspace=str(self.workspace), runtime=dummy_runtime)
+        self._setup_dummy_tools(dummy_runtime, loop.dispatcher)
 
         result = loop.run("Read test.txt")
         self.assertEqual(result, "Done reading")
@@ -93,14 +93,21 @@ class TestAgentRuntimeSeparation(unittest.TestCase):
         self.assertEqual(action.arguments, {"paths": ["test.txt"]})
 
     def test_2_runtime_executes_action(self):
-        """2. Runtime receives AgentAction and returns RuntimeObservation."""
-        self.registry.register(
-            Tool("read_files", "Read files", {}, Capability.READ_FILES, lambda paths: "file content")
-        )
+        """2. Runtime receives ApprovedExecutionRequest and returns RuntimeObservation."""
+        read_tool = Tool("read_files", "Read files", {}, Capability.READ_FILES, lambda paths: "file content")
+        self.registry.register(read_tool)
+        definition = self.registry.get_definition("read_files")
+        handler = self.registry.get_handler("read_files")
         runtime = LocalRuntime(self.dispatcher)
         action = AgentAction.create("read_files", {"paths": ["test.txt"]}, action_id="act_100")
+        request = ApprovedExecutionRequest(
+            action=action,
+            definition=definition,
+            handler=handler,
+            arguments={"paths": ["test.txt"]},
+        )
 
-        obs = runtime.execute_action(action)
+        obs = runtime.execute_approved(request)
         self.assertIsInstance(obs, RuntimeObservation)
         self.assertEqual(obs.action_id, "act_100")
         self.assertEqual(obs.tool_name, "read_files")
@@ -119,22 +126,21 @@ class TestAgentRuntimeSeparation(unittest.TestCase):
         """4. AgentLoop delegates execution strictly to RuntimeProtocol."""
         mock_model = MagicMock(spec=ModelProvider)
         mock_model.complete.side_effect = [
-            ModelResponse(text="", tool_calls=[ToolCall("c1", "shell", {"executable": "echo"})]),
+            ModelResponse(text="", tool_calls=[ToolCall("c1", "execute_command", {"command": "echo"})]),
             ModelResponse(text="Echo complete", tool_calls=[]),
         ]
-        dummy_runtime = DummyRuntime([{"name": "shell"}])
+        dummy_runtime = DummyRuntime([{"name": "execute_command"}])
         loop = AgentLoop(model=mock_model, workspace=str(self.workspace), runtime=dummy_runtime)
+        self._setup_dummy_tools(dummy_runtime, loop.dispatcher)
 
         loop.run("Run echo")
         self.assertEqual(len(dummy_runtime.executed_actions), 1)
-        self.assertEqual(dummy_runtime.executed_actions[0].tool_name, "shell")
+        self.assertEqual(dummy_runtime.executed_actions[0].tool_name, "execute_command")
 
     def test_5_runtime_error_boundary(self):
         """5. Execution errors in Runtime produce RuntimeObservation(success=False)."""
-        runtime = LocalRuntime(self.dispatcher)
         # Calling an unregistered tool in dispatcher
-        action = AgentAction.create("unknown_tool", {}, action_id="act_err")
-        obs = runtime.execute_action(action)
+        obs = self.dispatcher.dispatch("unknown_tool", {}, return_observation=True, action_id="act_err")
 
         self.assertIsInstance(obs, RuntimeObservation)
         self.assertEqual(obs.action_id, "act_err")
@@ -164,20 +170,29 @@ class TestAgentRuntimeSeparation(unittest.TestCase):
 
     def test_8_tool_dispatcher_behind_runtime(self):
         """8. ToolDispatcher is executed strictly behind Runtime layer."""
-        self.registry.register(
-            Tool("read_files", "Read files", {}, Capability.READ_FILES, lambda paths: "hello world")
-        )
+        read_tool = Tool("read_files", "Read files", {}, Capability.READ_FILES, lambda paths: "hello world")
+        self.registry.register(read_tool)
         runtime = LocalRuntime(self.dispatcher)
-        action = AgentAction.create("read_files", {"paths": ["a.txt"]})
-        obs = runtime.execute_action(action)
+        self.dispatcher.runtime = runtime
+        obs = self.dispatcher.dispatch("read_files", {"paths": ["a.txt"]}, return_observation=True, action_id="act_888")
         self.assertTrue(obs.success)
         self.assertEqual(obs.output, "hello world")
 
     def test_9_action_observation_matching_id(self):
         """9. AgentAction and RuntimeObservation preserve matching action_id."""
+        dummy_tool = Tool("any_tool", "Any tool", {}, Capability.READ_FILES, lambda: "ok")
+        self.registry.register(dummy_tool)
+        definition = self.registry.get_definition("any_tool")
+        handler = self.registry.get_handler("any_tool")
         action = AgentAction.create("any_tool", action_id="custom_id_999")
         runtime = LocalRuntime(self.dispatcher)
-        obs = runtime.execute_action(action)
+        request = ApprovedExecutionRequest(
+            action=action,
+            definition=definition,
+            handler=handler,
+            arguments={},
+        )
+        obs = runtime.execute_approved(request)
         self.assertEqual(action.action_id, obs.action_id)
         self.assertEqual(obs.action_id, "custom_id_999")
 

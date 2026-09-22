@@ -14,6 +14,7 @@ from ada.security.permissions import Policy
 from ada.tools.execution.command import CommandSpec, CommandPolicyError, execute_command
 from ada.tools.execution.git import GitTool, GitResult, GitExecutionError
 from ada.tools.execution.sandbox_manager import SandboxManager, ExecutionSpec
+from ada.tools.execution.types import ExecutionMode
 from ada.tools.execution.sandbox import SandboxPolicy, NetworkMode, AppContainerSandbox
 
 
@@ -36,7 +37,6 @@ class TestSandboxAdversarialSecurity(unittest.TestCase):
             executable=sys.executable,
             arguments=(),
             cwd=self.workspace,
-            sandbox_enabled=True,
         )
 
         manager = SandboxManager()
@@ -99,7 +99,6 @@ except Exception as e:
             executable=sys.executable,
             arguments=("-c", py_code),
             cwd=subfolder,
-            sandbox_enabled=True,
         )
 
         manager = SandboxManager()
@@ -181,7 +180,7 @@ time.sleep(60)
             arguments=("-c", spawn_code),
             cwd=self.workspace,
             timeout_seconds=2,
-            sandbox_enabled=False,
+            execution_mode=ExecutionMode.HOST_CONTAINED,
         )
 
         res = SandboxManager().execute(spec)
@@ -197,7 +196,6 @@ time.sleep(60)
             executable=sys.executable,
             arguments=(),
             cwd=self.workspace,
-            sandbox_enabled=True,
         )
         manager = SandboxManager()
 

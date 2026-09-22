@@ -13,12 +13,12 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from ada.execution.sandbox import (
+from ada.executor import (
     TaskExecutor,
     TaskExecutionRequest,
     TaskExecutionResult,
-    CancellationSignal,
 )
+from ada.core.cancellation import CancellationSignal
 from ada.security.policy import (
     PathPolicy,
     PathTraversalError,
@@ -32,6 +32,7 @@ from ada.core.models import (
     FileModificationRequest,
     Project,
     Task,
+    TaskStatus,
 )
 from ada.verification.engine import VerificationEngine, VerificationResult
 
@@ -172,7 +173,7 @@ class AgentLoop:
                 timeout_seconds=30.0,
             )
             dummy_project = Project(name='agent_loop_project', workspace=self.workspace, project_id='agent_loop_proj')
-            dummy_task = Task(task_id='agent_loop_task', project_id='agent_loop_proj', title=objective)
+            dummy_task = Task(task_id='agent_loop_task', project_id='agent_loop_proj', title=objective, status=TaskStatus.READY)
             exec_res: TaskExecutionResult = self.task_executor.execute(
                 dummy_project,
                 dummy_task,

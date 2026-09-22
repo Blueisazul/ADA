@@ -29,7 +29,8 @@ from ada.core.context import (
 from ada.core.llm_client import OllamaClient
 from ada.core.qwen_reasoner import QwenAgentReasoner
 from ada.core.models import TaskStatus
-from ada.execution.sandbox import CancellationSignal, TaskExecutionResult, TaskExecutor
+from ada.core.cancellation import CancellationSignal
+from ada.executor import TaskExecutionResult, TaskExecutor
 from ada.verification.engine import (
     FileContainsCheck,
     VerificationEngine,

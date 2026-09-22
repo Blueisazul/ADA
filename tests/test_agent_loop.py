@@ -17,12 +17,12 @@ from ada.core.agent_loop import (
     DeterministicReasoner,
     AgentIteration,
 )
-from ada.execution.sandbox import (
+from ada.executor import (
     TaskExecutor,
     TaskExecutionRequest,
     TaskExecutionResult,
-    CancellationSignal,
 )
+from ada.core.cancellation import CancellationSignal
 from ada.core.models import TaskStatus
 from ada.security.policy import PathTraversalError, WorkspaceViolationError
 from ada.verification.engine import VerificationEngine, VerificationResult

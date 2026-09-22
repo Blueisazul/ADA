@@ -62,28 +62,28 @@ class TestAppContainerNetworkIsolation(unittest.TestCase):
     def test_1_capabilities_verification(self) -> None:
         """Test 4: Verify capability SIDs generated per NetworkMode."""
         # DENY -> 0 capabilities
-        p_deny = SandboxPolicy(enabled=True, network_mode=NetworkMode.DENY, workspace_path=self.test_ws)
+        p_deny = SandboxPolicy(network_mode=NetworkMode.DENY, workspace_path=self.test_ws)
         with AppContainerSandbox(policy=p_deny) as sb_deny:
             self.assertEqual(len(sb_deny._cap_sids), 0)
 
         # ALLOW_INTERNET -> S-1-15-3-1
-        p_net = SandboxPolicy(enabled=True, network_mode=NetworkMode.ALLOW_INTERNET, workspace_path=self.test_ws)
+        p_net = SandboxPolicy(network_mode=NetworkMode.ALLOW_INTERNET, workspace_path=self.test_ws)
         with AppContainerSandbox(policy=p_net) as sb_net:
             self.assertEqual(len(sb_net._cap_sids), 1)
 
         # ALLOW_PRIVATE_NETWORK -> S-1-15-3-3
-        p_priv = SandboxPolicy(enabled=True, network_mode=NetworkMode.ALLOW_PRIVATE_NETWORK, workspace_path=self.test_ws)
+        p_priv = SandboxPolicy(network_mode=NetworkMode.ALLOW_PRIVATE_NETWORK, workspace_path=self.test_ws)
         with AppContainerSandbox(policy=p_priv) as sb_priv:
             self.assertEqual(len(sb_priv._cap_sids), 1)
 
         # Rejection of invalid arbitrary capability strings
         with self.assertRaises(SandboxConfigurationError):
-            SandboxPolicy(enabled=True, network_mode="INVALID_CAPABILITY", workspace_path=self.test_ws)
+            SandboxPolicy(network_mode="INVALID_CAPABILITY", workspace_path=self.test_ws)
 
     def test_2_deny_mode_blocks_connections(self) -> None:
         """Test 1: Verify NetworkMode.DENY blocks local and external TCP connections."""
         port, accepted, t, server = self._start_local_server()
-        policy = SandboxPolicy(enabled=True, network_mode=NetworkMode.DENY, workspace_path=self.test_ws)
+        policy = SandboxPolicy(network_mode=NetworkMode.DENY, workspace_path=self.test_ws)
 
         try:
             with Win32JobManager() as job:
@@ -119,7 +119,7 @@ class TestAppContainerNetworkIsolation(unittest.TestCase):
 
     def test_3_allow_private_network_empirical_behavior(self) -> None:
         """Test 2: Document empirical behavior for NetworkMode.ALLOW_PRIVATE_NETWORK."""
-        policy = SandboxPolicy(enabled=True, network_mode=NetworkMode.ALLOW_PRIVATE_NETWORK, workspace_path=self.test_ws)
+        policy = SandboxPolicy(network_mode=NetworkMode.ALLOW_PRIVATE_NETWORK, workspace_path=self.test_ws)
 
         with Win32JobManager() as job:
             with AppContainerSandbox(policy=policy) as sandbox:
@@ -135,7 +135,7 @@ class TestAppContainerNetworkIsolation(unittest.TestCase):
 
     def test_4_allow_internet_empirical_behavior(self) -> None:
         """Test 3: Verify NetworkMode.ALLOW_INTERNET permits outbound TCP connections."""
-        policy = SandboxPolicy(enabled=True, network_mode=NetworkMode.ALLOW_INTERNET, workspace_path=self.test_ws)
+        policy = SandboxPolicy(network_mode=NetworkMode.ALLOW_INTERNET, workspace_path=self.test_ws)
 
         with Win32JobManager() as job:
             with AppContainerSandbox(policy=policy) as sandbox:
@@ -150,7 +150,7 @@ class TestAppContainerNetworkIsolation(unittest.TestCase):
 
     def test_5_firewall_and_cleanup_verification(self) -> None:
         """Tests 5-10: Verify no firewall alterations, clean server & sandbox cleanup."""
-        policy = SandboxPolicy(enabled=True, network_mode=NetworkMode.DENY, workspace_path=self.test_ws)
+        policy = SandboxPolicy(network_mode=NetworkMode.DENY, workspace_path=self.test_ws)
         sb = AppContainerSandbox(policy=policy)
         sb.prepare()
         self.assertTrue(sb.is_prepared)

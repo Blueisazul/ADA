@@ -23,13 +23,8 @@ from ada.core.agent_loop import (
 )
 from ada.core.llm_client import LLMClient, OllamaClient
 from ada.core.qwen_reasoner import QwenAgentReasoner
-from ada.execution.sandbox import (
-    AppContainerSandbox,
-    CancellationSignal,
-    TaskExecutionRequest,
-    TaskExecutor,
-    Win32JobManager,
-)
+from ada.core.cancellation import CancellationSignal
+from ada.executor import TaskExecutionRequest, TaskExecutor
 from ada.verification.engine import VerificationEngine
 
 

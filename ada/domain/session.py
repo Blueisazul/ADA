@@ -61,6 +61,50 @@ class SessionState:
         self.task_tree = task_tree
         self.touch()
 
+    @property
+    def active_plan(self) -> Any:
+        from ada.domain.plan import StructuredPlan
+        val = self.metadata.get("active_plan")
+        if isinstance(val, StructuredPlan):
+            return val
+        if isinstance(val, dict):
+            try:
+                plan = StructuredPlan.from_dict(val)
+                self.metadata["active_plan"] = plan
+                return plan
+            except Exception:
+                return None
+        return None
+
+    @active_plan.setter
+    def active_plan(self, plan: Any) -> None:
+        if plan is None:
+            self.metadata.pop("active_plan", None)
+        else:
+            self.metadata["active_plan"] = plan
+
+    @property
+    def execution_intent(self) -> Any:
+        from ada.domain.intent import ExecutionIntent
+        val = self.metadata.get("execution_intent")
+        if isinstance(val, ExecutionIntent):
+            return val
+        if isinstance(val, dict):
+            try:
+                intent = ExecutionIntent.from_dict(val)
+                self.metadata["execution_intent"] = intent
+                return intent
+            except Exception:
+                return None
+        return None
+
+    @execution_intent.setter
+    def execution_intent(self, intent: Any) -> None:
+        if intent is None:
+            self.metadata.pop("execution_intent", None)
+        else:
+            self.metadata["execution_intent"] = intent
+
     def to_dict(self) -> Dict[str, Any]:
         """Serializes SessionState to a JSON-compatible dictionary."""
         return {
@@ -93,3 +137,4 @@ class SessionState:
             created_at=data.get("created_at"),
             updated_at=data.get("updated_at"),
         )
+

@@ -132,6 +132,7 @@ class StructuredPlan:
     """Complete decomposed plan aggregate for a task."""
     plan_id: str
     goal: str
+    intent_id: str = ""
     steps: List[PlanStep] = field(default_factory=list)
     state: PlanState = PlanState.DRAFT
     revision: int = 0
@@ -147,6 +148,7 @@ class StructuredPlan:
         goal: str,
         steps: List[PlanStep],
         plan_id: Optional[str] = None,
+        intent_id: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
         execution_intent: Optional[ExecutionIntent] = None,
     ) -> "StructuredPlan":
@@ -159,9 +161,11 @@ class StructuredPlan:
                 intent = raw
             elif isinstance(raw, dict):
                 intent = ExecutionIntent.from_dict(raw)
+        resolved_intent_id = intent_id or (intent.intent_id if intent else "")
         return cls(
             plan_id=pid,
             goal=goal,
+            intent_id=resolved_intent_id,
             steps=steps,
             state=PlanState.DRAFT,
             revision=0,
@@ -200,8 +204,10 @@ class StructuredPlan:
 
     def to_dict(self) -> Dict[str, Any]:
         """Serializes StructuredPlan to a JSON-safe dictionary."""
+        resolved_intent_id = self.intent_id or (self.execution_intent.intent_id if self.execution_intent else "")
         d = {
             "plan_id": self.plan_id,
+            "intent_id": resolved_intent_id,
             "goal": self.goal,
             "steps": [s.to_dict() for s in self.steps],
             "state": self.state.value if isinstance(self.state, Enum) else str(self.state),
@@ -240,9 +246,14 @@ class StructuredPlan:
             elif isinstance(meta_intent, ExecutionIntent):
                 intent_obj = meta_intent
 
+        resolved_intent_id = str(data.get("intent_id", "")).strip()
+        if not resolved_intent_id and intent_obj:
+            resolved_intent_id = intent_obj.intent_id
+
         return cls(
             plan_id=str(data["plan_id"]),
             goal=str(data.get("goal", "")),
+            intent_id=resolved_intent_id,
             steps=steps,
             state=state,
             revision=int(data.get("revision", 0)),

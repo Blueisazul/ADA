@@ -375,6 +375,7 @@ class PlanDrivenOrchestrator:
                     step.allowed_tools = ["read_files", "search"]
 
         if execution_intent:
+            initial_plan.intent_id = execution_intent.intent_id
             initial_plan.execution_intent = execution_intent
             initial_plan.metadata["execution_intent"] = execution_intent.to_dict()
 
@@ -837,6 +838,7 @@ class PlanDrivenOrchestrator:
 
         # 9 & 10. Preserve original ExecutionIntent deterministically and enforce read-only
         if execution_intent:
+            revised.intent_id = execution_intent.intent_id
             revised.execution_intent = execution_intent
             revised.metadata["execution_intent"] = execution_intent.to_dict()
             if execution_intent.read_only or not execution_intent.mutation_allowed:

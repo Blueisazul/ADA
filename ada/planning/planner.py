@@ -238,9 +238,13 @@ class StructuredPlanner:
         if execution_intent:
             plan_meta["execution_intent"] = execution_intent.to_dict()
 
-        structured_plan = StructuredPlan.create(goal=goal, steps=steps, metadata=plan_meta)
-        if execution_intent:
-            structured_plan.execution_intent = execution_intent
+        structured_plan = StructuredPlan.create(
+            goal=goal,
+            steps=steps,
+            intent_id=execution_intent.intent_id if execution_intent else "",
+            metadata=plan_meta,
+            execution_intent=execution_intent,
+        )
         return structured_plan
 
     def replan(
@@ -307,9 +311,12 @@ class StructuredPlanner:
         if "approval_request_id" in meta:
             meta["superseded_approval_request_id"] = meta.pop("approval_request_id")
 
+        resolved_intent_id = previous_plan.intent_id or (previous_plan.execution_intent.intent_id if previous_plan.execution_intent else "")
+
         return StructuredPlan(
             plan_id=previous_plan.plan_id,
             goal=previous_plan.goal,
+            intent_id=resolved_intent_id,
             steps=new_steps,
             state=PlanState.DRAFT,
             revision=new_revision_idx,
@@ -317,6 +324,7 @@ class StructuredPlanner:
             updated_at=now,
             revisions=revisions,
             metadata=meta,
+            execution_intent=previous_plan.execution_intent,
         )
 
     def _parse_json_response(self, text: str, fallback_goal: str) -> Dict[str, Any]:

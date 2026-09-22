@@ -13,11 +13,10 @@ from ada.planning.validator import PlanValidator, PlanValidationError
 
 def test_invariant_a_tool_outside_intent_rejected():
     """Invariant A: A plan using a tool outside ExecutionIntent allowed_tools must be rejected."""
-    # Create intent with allowed_tools attribute mock/dataclass extension
     intent = ExecutionIntent.analysis_only(target_paths=("src/",))
-    # analysis_only is read_only=True, mutation_allowed=False
     plan = StructuredPlan.create(
         goal="Test mutating tool in read-only intent",
+        intent_id=intent.intent_id,
         steps=[
             PlanStep(
                 id="step_1",
@@ -39,6 +38,7 @@ def test_invariant_b_path_outside_intent_rejected():
     intent = ExecutionIntent.direct_execution(target_paths=("src/allowed.py",))
     plan = StructuredPlan.create(
         goal="Touch restricted path",
+        intent_id=intent.intent_id,
         steps=[
             PlanStep(
                 id="step_1",
@@ -60,6 +60,7 @@ def test_invariant_c_d_valid_plan_produces_subset_scope():
     intent = ExecutionIntent.direct_execution(target_paths=("src/main.py", "tests/test_main.py"))
     plan = StructuredPlan.create(
         goal="Valid code inspection",
+        intent_id=intent.intent_id,
         steps=[
             PlanStep(
                 id="step_1",
@@ -112,6 +113,7 @@ def test_invariant_f_scope_cannot_broaden_intent():
     intent = ExecutionIntent.direct_execution(target_paths=("src/app.py",))
     plan = StructuredPlan.create(
         goal="Attempt broadening path",
+        intent_id=intent.intent_id,
         steps=[
             PlanStep(
                 id="step_1",
@@ -129,8 +131,10 @@ def test_invariant_f_scope_cannot_broaden_intent():
 
 def test_invariant_g_step_limit_enforced():
     """Invariant G: Authorized step limit cannot exceed maximum allowed steps."""
+    intent = ExecutionIntent.direct_execution()
     plan = StructuredPlan.create(
         goal="Too many steps plan",
+        intent_id=intent.intent_id,
         steps=[
             PlanStep(
                 id=f"step_{i}",
@@ -145,7 +149,7 @@ def test_invariant_g_step_limit_enforced():
     )
     validator = PlanValidator(max_steps=10)
     with pytest.raises(PlanValidationError) as exc_info:
-        validator.authorize(plan)
+        validator.authorize(plan, intent=intent)
     assert "exceeds maximum allowed steps" in str(exc_info.value)
 
 
@@ -165,8 +169,10 @@ def test_invariant_h_no_authorization_token():
 
 def test_invariant_i_no_invalid_authorization_fallback():
     """Invariant I: Invalid plan authorization throws exception and produces no scope fallback."""
+    intent = ExecutionIntent.direct_execution()
     invalid_plan = StructuredPlan.create(
         goal="",  # Empty goal -> invalid
+        intent_id=intent.intent_id,
         steps=[
             PlanStep(
                 id="step_1",
@@ -179,4 +185,185 @@ def test_invariant_i_no_invalid_authorization_fallback():
     )
     validator = PlanValidator()
     with pytest.raises(PlanValidationError):
-        validator.authorize(invalid_plan)
+        validator.authorize(invalid_plan, intent=intent)
+
+
+# ==============================================================================
+# A.2.3-B.1.2 CANONICAL INTENT <-> STRUCTURED PLAN IDENTITY TESTS
+# ==============================================================================
+
+def test_test_a_missing_identity():
+    """Test A (A.2.3-B.1.2): Missing plan.intent_id fails closed during authorization."""
+    intent = ExecutionIntent.direct_execution(target_paths=("src/main.py",), intent_id="I1")
+    plan = StructuredPlan.create(
+        goal="Missing identity plan",
+        intent_id="",  # Empty intent_id!
+        steps=[
+            PlanStep(
+                id="s1",
+                objective="Inspect file",
+                allowed_tools=["read_files"],
+                affected_paths=["src/main.py"],
+                verification_criteria=["Inspected"],
+            )
+        ],
+    )
+    validator = PlanValidator()
+    with pytest.raises(PlanValidationError) as exc_info:
+        validator.authorize(plan, intent=intent)
+    assert "without intent_id" in str(exc_info.value)
+    assert plan.intent_id == ""  # Proves validator did NOT mutate plan.intent_id
+
+
+def test_test_b_mismatched_identity():
+    """Test B (A.2.3-B.1.2): Mismatched plan.intent_id and intent.intent_id is rejected fail closed."""
+    intent = ExecutionIntent.direct_execution(target_paths=("src/main.py",), intent_id="I2")
+    plan = StructuredPlan.create(
+        goal="Mismatched plan",
+        intent_id="I1",  # Mismatched!
+        steps=[
+            PlanStep(
+                id="s1",
+                objective="Inspect file",
+                allowed_tools=["read_files"],
+                affected_paths=["src/main.py"],
+                verification_criteria=["Inspected"],
+            )
+        ],
+    )
+    validator = PlanValidator()
+    with pytest.raises(PlanValidationError) as exc_info:
+        validator.authorize(plan, intent=intent)
+    assert "does not match ExecutionIntent intent_id" in str(exc_info.value)
+    assert plan.intent_id == "I1"  # Proves validator did NOT mutate plan.intent_id
+
+
+def test_test_c_matching_identity():
+    """Test C (A.2.3-B.1.2): Matching plan.intent_id and intent.intent_id succeeds."""
+    intent = ExecutionIntent.direct_execution(target_paths=("src/main.py",), intent_id="I1")
+    plan = StructuredPlan.create(
+        goal="Matching identity plan",
+        intent_id="I1",
+        steps=[
+            PlanStep(
+                id="s1",
+                objective="Inspect file",
+                allowed_tools=["read_files"],
+                affected_paths=["src/main.py"],
+                verification_criteria=["Inspected"],
+            )
+        ],
+    )
+    validator = PlanValidator()
+    scope = validator.authorize(plan, intent=intent)
+    assert scope is not None
+    assert scope.intent_id == "I1"
+    assert scope.plan_id == plan.plan_id
+
+
+def test_test_d_validator_does_not_mutate_identity():
+    """Test D (A.2.3-B.1.2): PlanValidator does NOT silently mutate plan.intent_id when authorizing."""
+    intent = ExecutionIntent.direct_execution(target_paths=("src/main.py",), intent_id="I1")
+    plan = StructuredPlan.create(
+        goal="Unbound plan",
+        intent_id="",  # Empty!
+        steps=[
+            PlanStep(
+                id="s1",
+                objective="Inspect file",
+                allowed_tools=["read_files"],
+                affected_paths=["src/main.py"],
+                verification_criteria=["Inspected"],
+            )
+        ],
+    )
+    validator = PlanValidator()
+    with pytest.raises(PlanValidationError):
+        validator.authorize(plan, intent=intent)
+
+    # Verification: plan.intent_id MUST remain empty string ""
+    assert plan.intent_id == ""
+
+
+def test_no_intent_provided_fails_closed():
+    """Test (A.2.3-B.1.2): Attempting to authorize plan without any ExecutionIntent fails closed."""
+    plan = StructuredPlan.create(
+        goal="No intent plan",
+        intent_id="I1",
+        steps=[
+            PlanStep(
+                id="s1",
+                objective="Inspect file",
+                allowed_tools=["read_files"],
+                affected_paths=["src/main.py"],
+                verification_criteria=["Inspected"],
+            )
+        ],
+    )
+    validator = PlanValidator()
+    with pytest.raises(PlanValidationError) as exc_info:
+        validator.authorize(plan, intent=None)
+    assert "without a governing ExecutionIntent" in str(exc_info.value)
+
+
+def test_serialization_preserves_intent_id():
+    """Test: to_dict() and from_dict() preserve intent_id string key."""
+    plan = StructuredPlan.create(
+        goal="Serialization goal",
+        steps=[
+            PlanStep(
+                id="s1",
+                objective="Obj",
+                allowed_tools=["read_files"],
+                affected_paths=["src/main.py"],
+                verification_criteria=["Criteria"],
+            )
+        ],
+        intent_id="intent_serde_456",
+    )
+    d = plan.to_dict()
+    assert d["intent_id"] == "intent_serde_456"
+
+    restored = StructuredPlan.from_dict(d)
+    assert restored.intent_id == "intent_serde_456"
+    assert restored.plan_id == plan.plan_id
+
+
+def test_replanning_preserves_intent_id():
+    """Test: replan() propagates original intent_id to revision N+1."""
+    from ada.planning.planner import StructuredPlanner
+    from unittest.mock import MagicMock
+
+    intent = ExecutionIntent.direct_execution(target_paths=("src/main.py",), intent_id="intent_replan_789")
+    mock_model = MagicMock()
+    mock_model.complete.return_value = MagicMock(
+        text='{"goal": "Goal", "steps": [{"id": "step_2", "objective": "New obj", "dependencies": [], "allowed_tools": ["read_files"], "affected_paths": ["src/main.py"], "verification_criteria": ["Done"]}]}'
+    )
+    planner = StructuredPlanner(model_or_llm_client=mock_model)
+
+    initial_plan = StructuredPlan.create(
+        goal="Goal",
+        steps=[
+            PlanStep(
+                id="step_1",
+                objective="Obj 1",
+                allowed_tools=["read_files"],
+                affected_paths=["src/main.py"],
+                verification_criteria=["Done"],
+            )
+        ],
+        intent_id="intent_replan_789",
+        execution_intent=intent,
+    )
+    failed_step = initial_plan.steps[0]
+
+    revised_plan = planner.replan(
+        previous_plan=initial_plan,
+        failed_step=failed_step,
+        evidence="Step 1 failed verification",
+        reason="Verification failure",
+    )
+
+    assert revised_plan.revision == 1
+    assert revised_plan.intent_id == "intent_replan_789"
+

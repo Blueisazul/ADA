@@ -49,6 +49,7 @@ def test_2_authorized_scope_contains_correct_intent_id():
     intent = ExecutionIntent.direct_execution(target_paths=("src/main.py",))
     plan = StructuredPlan.create(
         goal="Test goal",
+        intent_id=intent.intent_id,
         steps=[PlanStep(id="s1", objective="Obj", allowed_tools=["read_files"], affected_paths=["src/main.py"], verification_criteria=["OK"])],
     )
     validator = PlanValidator()
@@ -58,12 +59,13 @@ def test_2_authorized_scope_contains_correct_intent_id():
 
 def test_3_authorized_scope_contains_correct_plan_revision():
     """Test 3: Authorized scope contains correct plan_revision."""
+    intent = ExecutionIntent.direct_execution()
     plan = StructuredPlan.create(
         goal="Test revision",
+        intent_id=intent.intent_id,
         steps=[PlanStep(id="s1", objective="Obj", allowed_tools=["read_files"], affected_paths=["src/main.py"], verification_criteria=["OK"])],
     )
     plan.revision = 2
-    intent = ExecutionIntent.direct_execution()
     validator = PlanValidator()
     scope = validator.authorize(plan, intent=intent)
     assert scope.plan_revision == 2
@@ -520,6 +522,7 @@ def test_19_plan_validator_path_containment_semantics(workspace_path: Path):
     # 1. Subpath src/main.py inside target_paths ("src") -> ACCEPTED
     plan_valid = StructuredPlan.create(
         goal="Test subpath",
+        intent_id=intent.intent_id,
         steps=[PlanStep(id="s1", objective="Obj", allowed_tools=["read_files"], affected_paths=["src/main.py"], verification_criteria=["OK"])],
     )
     scope = validator.authorize(plan_valid, intent=intent)
@@ -529,6 +532,7 @@ def test_19_plan_validator_path_containment_semantics(workspace_path: Path):
     # 2. Outside path tests/test_x.py -> DENIED
     plan_invalid = StructuredPlan.create(
         goal="Test outside path",
+        intent_id=intent.intent_id,
         steps=[PlanStep(id="s1", objective="Obj", allowed_tools=["read_files"], affected_paths=["tests/test_x.py"], verification_criteria=["OK"])],
     )
     with pytest.raises(PlanValidationError) as exc_info:
@@ -742,6 +746,7 @@ def test_24_a23_new_revision_receives_new_scope(workspace_path: Path):
     validator = PlanValidator(workspace=workspace_path)
     plan_rev0 = StructuredPlan.create(
         goal="Goal",
+        intent_id=intent.intent_id,
         steps=[PlanStep(id="s1", objective="Obj1", allowed_tools=["read_files"], affected_paths=["src/main.py"], verification_criteria=["Verified"])],
     )
     scope_rev0 = validator.authorize(plan_rev0, intent=intent)
@@ -752,6 +757,7 @@ def test_24_a23_new_revision_receives_new_scope(workspace_path: Path):
     # Simulate replan creating plan_rev1 (revision=1)
     plan_rev1 = StructuredPlan(
         plan_id=plan_rev0.plan_id,
+        intent_id=intent.intent_id,
         goal=plan_rev0.goal,
         steps=[PlanStep(id="s1_rev", objective="Obj1 rev", allowed_tools=["read_files", "search"], affected_paths=["src/helper.py"], verification_criteria=["Verified"])],
         revision=1,
@@ -771,6 +777,7 @@ def test_25_a23_old_scope_cannot_authorize_new_revision(workspace_path: Path):
     validator = PlanValidator(workspace=workspace_path)
     plan_rev0 = StructuredPlan.create(
         goal="Goal",
+        intent_id=intent.intent_id,
         steps=[PlanStep(id="s1", objective="Obj", allowed_tools=["read_files"], affected_paths=["src/main.py"], verification_criteria=["Verified"])],
     )
     scope_rev0 = validator.authorize(plan_rev0, intent=intent)
@@ -800,6 +807,7 @@ def test_26_a23_new_scope_can_authorize_new_revision(workspace_path: Path):
     validator = PlanValidator(workspace=workspace_path)
     plan_rev1 = StructuredPlan(
         plan_id="p100",
+        intent_id=intent.intent_id,
         goal="Goal",
         steps=[PlanStep(id="s1", objective="Obj", allowed_tools=["read_files"], affected_paths=["src/main.py"], verification_criteria=["Verified"])],
         revision=1,
@@ -829,6 +837,7 @@ def test_27_a23_intent_ceiling_remains_enforced(workspace_path: Path):
 
     plan_violating = StructuredPlan(
         plan_id="p101",
+        intent_id=intent.intent_id,
         goal="Violating replan",
         steps=[PlanStep(id="s1", objective="Obj", allowed_tools=["read_files"], affected_paths=["etc/shadow"], verification_criteria=["Verified"])],
         revision=1,
@@ -845,6 +854,7 @@ def test_28_a23_failed_authorization_retains_no_valid_scope(workspace_path: Path
 
     plan_mutating_replan = StructuredPlan(
         plan_id="p102",
+        intent_id=intent.intent_id,
         goal="Mutating replan in read-only intent",
         steps=[PlanStep(id="s1", objective="Obj", allowed_tools=["apply_patch"], affected_paths=["src/main.py"], verification_criteria=["Verified"])],
         revision=1,

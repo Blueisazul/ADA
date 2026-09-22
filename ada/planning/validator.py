@@ -167,43 +167,54 @@ class PlanValidator:
 
         effective_intent = intent or getattr(plan, "execution_intent", None)
 
-        if effective_intent is not None:
-            # 2. Check ExecutionIntent tool boundaries
-            allowed_tools_intent = getattr(effective_intent, "allowed_tools", None)
-            if allowed_tools_intent is not None and len(allowed_tools_intent) > 0:
-                allowed_set = set(str(t).strip().lower() for t in allowed_tools_intent)
-                for step in plan.steps:
-                    for tool_name in step.allowed_tools:
-                        clean_tool = str(tool_name).strip().lower()
-                        if clean_tool not in allowed_set:
-                            raise PlanValidationError(
-                                f"Step '{step.id}' requests tool '{clean_tool}' outside ExecutionIntent allowed_tools."
-                            )
+        if effective_intent is None:
+            raise PlanValidationError("Cannot authorize StructuredPlan without a governing ExecutionIntent.")
 
-            # 3. Check read-only / mutation constraints
-            if getattr(effective_intent, "read_only", False) or not getattr(effective_intent, "mutation_allowed", True):
-                for step in plan.steps:
-                    for tool_name in step.allowed_tools:
-                        clean_tool = str(tool_name).strip().lower()
-                        if clean_tool in {"file_write", "write_file", "apply_patch", "delete_file", "execute_command"}:
-                            raise PlanValidationError(
-                                f"Step '{step.id}' requests mutating tool '{clean_tool}' under read-only ExecutionIntent."
-                            )
+        if not plan.intent_id or not plan.intent_id.strip():
+            raise PlanValidationError("Cannot authorize StructuredPlan without intent_id.")
 
-            # 4. Check ExecutionIntent target paths boundaries
-            target_paths_intent = getattr(effective_intent, "target_paths", ())
-            if target_paths_intent and len(target_paths_intent) > 0:
-                from ada.security.policy_engine import _is_contained_in_scope_paths
-                allowed_paths = frozenset(str(p).strip() for p in target_paths_intent if str(p).strip())
-                ws_root = self.workspace or Path.cwd()
-                for step in plan.steps:
-                    for path_str in step.affected_paths:
-                        clean_path = str(path_str).strip()
-                        if clean_path:
-                            if not _is_contained_in_scope_paths(clean_path, allowed_paths, ws_root):
-                                raise PlanValidationError(
-                                    f"Step '{step.id}' references path '{clean_path}' outside ExecutionIntent target_paths."
-                                )
+        effective_intent_id = getattr(effective_intent, "intent_id", "")
+        if plan.intent_id != effective_intent_id:
+            raise PlanValidationError(
+                f"StructuredPlan intent_id '{plan.intent_id}' does not match ExecutionIntent intent_id '{effective_intent_id}'."
+            )
+
+        # 2. Check ExecutionIntent tool boundaries
+        allowed_tools_intent = getattr(effective_intent, "allowed_tools", None)
+        if allowed_tools_intent is not None and len(allowed_tools_intent) > 0:
+            allowed_set = set(str(t).strip().lower() for t in allowed_tools_intent)
+            for step in plan.steps:
+                for tool_name in step.allowed_tools:
+                    clean_tool = str(tool_name).strip().lower()
+                    if clean_tool not in allowed_set:
+                        raise PlanValidationError(
+                            f"Step '{step.id}' requests tool '{clean_tool}' outside ExecutionIntent allowed_tools."
+                        )
+
+        # 3. Check read-only / mutation constraints
+        if getattr(effective_intent, "read_only", False) or not getattr(effective_intent, "mutation_allowed", True):
+            for step in plan.steps:
+                for tool_name in step.allowed_tools:
+                    clean_tool = str(tool_name).strip().lower()
+                    if clean_tool in {"file_write", "write_file", "apply_patch", "delete_file", "execute_command"}:
+                        raise PlanValidationError(
+                            f"Step '{step.id}' requests mutating tool '{clean_tool}' under read-only ExecutionIntent."
+                        )
+
+        # 4. Check ExecutionIntent target paths boundaries
+        target_paths_intent = getattr(effective_intent, "target_paths", ())
+        if target_paths_intent and len(target_paths_intent) > 0:
+            from ada.security.policy_engine import _is_contained_in_scope_paths
+            allowed_paths = frozenset(str(p).strip() for p in target_paths_intent if str(p).strip())
+            ws_root = self.workspace or Path.cwd()
+            for step in plan.steps:
+                for path_str in step.affected_paths:
+                    clean_path = str(path_str).strip()
+                    if clean_path:
+                        if not _is_contained_in_scope_paths(clean_path, allowed_paths, ws_root):
+                            raise PlanValidationError(
+                                f"Step '{step.id}' references path '{clean_path}' outside ExecutionIntent target_paths."
+                            )
 
         # 5. Compute AuthorizedPlanScope: AuthorizedPlanScope ⊆ ExecutionIntent
         requested_tools = frozenset(
@@ -213,15 +224,13 @@ class PlanValidator:
             str(p).strip() for step in plan.steps for p in step.affected_paths if str(p).strip()
         )
 
-        intent_id = getattr(effective_intent, "intent_id", "") if effective_intent else ""
-
         max_steps = self.max_steps
         if effective_intent is not None and hasattr(effective_intent, "max_steps"):
             max_steps = min(self.max_steps, getattr(effective_intent, "max_steps", self.max_steps))
 
         return AuthorizedPlanScope(
             plan_id=plan.plan_id,
-            intent_id=str(intent_id),
+            intent_id=plan.intent_id,
             plan_revision=getattr(plan, "revision", 0),
             authorized_tools=requested_tools,
             authorized_paths=requested_paths,

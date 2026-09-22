@@ -73,6 +73,11 @@ class ToolDispatcher:
         runtime: Optional[Any] = None,
         return_observation: bool = False,
         action_id: Optional[str] = None,
+        authorized_scope: Optional[Any] = None,
+        is_planned_step: bool = False,
+        intent_id: str = "",
+        plan_id: str = "",
+        plan_revision: int = 0,
     ) -> Any:
         import uuid
         act_id = action_id or f"act_{uuid.uuid4().hex[:12]}"
@@ -138,14 +143,25 @@ class ToolDispatcher:
 
         # 4. Central Authorization via PolicyEngine
         if self.policy_engine:
+            target_paths: tuple[str, ...] = ()
+            if definition is not None and hasattr(definition, "extract_target_paths"):
+                target_paths = definition.extract_target_paths(arguments if isinstance(arguments, dict) else {})
+
             eval_ctx = PolicyEvaluationContext(
                 session_id=self.active_session_id,
                 active_mode=self.active_mode,
                 workspace_root=self.policy.workspace_root,
                 action_name=name,
                 arguments=arguments if isinstance(arguments, dict) else {},
+                is_planned_step=is_planned_step,
+                intent_id=intent_id,
+                plan_id=plan_id,
+                plan_revision=plan_revision,
+                authorized_scope=authorized_scope,
+                target_paths=target_paths,
             )
             decision = self.policy_engine.evaluate(eval_ctx)
+
 
             if decision.verdict == PolicyVerdict.DENY:
                 self.audit.record(name, arguments if isinstance(arguments, dict) else {}, f"denied by PolicyEngine: {decision.reason}", False)

@@ -12,6 +12,7 @@ from ada.domain.plan import (
     PlanState,
     PlanStepState,
     PlanRevision,
+    AuthorizedPlanScope,
     PlanAuthorizedScope,
 )
 
@@ -33,6 +34,7 @@ __all__ = [
     "PlanState",
     "PlanStepState",
     "PlanRevision",
+    "AuthorizedPlanScope",
     "PlanAuthorizedScope",
     "PlanValidationError",
     "PlanExecutionError",

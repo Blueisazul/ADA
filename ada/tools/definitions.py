@@ -132,6 +132,19 @@ class RuntimeRequirements:
             raise ValueError(f"timeout_seconds must be positive, got {self.timeout_seconds}")
 
 
+CANONICAL_TARGET_PATH_PARAMS: Dict[str, Tuple[str, ...]] = {
+    "read_files": ("paths",),
+    "list_files": ("path",),
+    "search": ("path",),
+    "apply_patch": ("path",),
+    "shell": ("cwd",),
+    "run_tests": ("paths",),
+    "git": ("path", "repo_path"),
+    "fetch_web": (),
+    "search_web": (),
+}
+
+
 @dataclass(frozen=True)
 class ToolDefinition:
     """
@@ -207,10 +220,37 @@ class ToolDefinition:
                 f"runtime_requirements must be a RuntimeRequirements instance, got {type(self.runtime_requirements).__name__}"
             )
 
+
     @property
     def is_mutating(self) -> bool:
         """Derived property indicating whether any effect mutates the workspace."""
         return any(e in (ToolEffect.WORKSPACE_MODIFY, ToolEffect.WORKSPACE_DELETE) for e in self.effects)
+
+    @property
+    def target_path_params(self) -> Tuple[str, ...]:
+        """Parameter names in tool arguments that contain target file/directory paths."""
+        clean_name = str(self.name).strip().lower()
+        return CANONICAL_TARGET_PATH_PARAMS.get(clean_name, ())
+
+    def extract_target_paths(self, arguments: Dict[str, Any]) -> Tuple[str, ...]:
+        """
+        Deterministically extracts target paths from tool invocation arguments
+        based on target_path_params declared for this tool definition.
+        """
+        if not isinstance(arguments, dict):
+            return ()
+        paths: List[str] = []
+        for param in self.target_path_params:
+            if param in arguments:
+                val = arguments[param]
+                if isinstance(val, str) and val.strip():
+                    paths.append(val.strip())
+                elif isinstance(val, (list, tuple)):
+                    for item in val:
+                        if isinstance(item, str) and item.strip():
+                            paths.append(item.strip())
+        return tuple(paths)
+
 
     @property
     def argument_schema(self) -> Dict[str, Any]:

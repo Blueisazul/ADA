@@ -255,6 +255,47 @@ class StructuredPlan:
 
 
 @dataclass(frozen=True)
+class AuthorizedPlanScope:
+    """
+    Immutable plan authorization scope established by PlanValidator.
+    Defines the upper bound of tools, paths, and step limits authorized for a plan.
+    Satisfies AuthorizedPlanScope ⊆ ExecutionIntent.
+    Identity tuple: (intent_id, plan_id, plan_revision).
+    """
+    plan_id: str
+    intent_id: str
+    authorized_tools: FrozenSet[str]
+    authorized_paths: FrozenSet[str]
+    max_steps_authorized: int
+    plan_revision: int = 0
+    authorized_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "plan_id": self.plan_id,
+            "intent_id": self.intent_id,
+            "plan_revision": self.plan_revision,
+            "authorized_tools": list(self.authorized_tools),
+            "authorized_paths": list(self.authorized_paths),
+            "max_steps_authorized": self.max_steps_authorized,
+            "authorized_at": self.authorized_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "AuthorizedPlanScope":
+        return cls(
+            plan_id=str(data["plan_id"]),
+            intent_id=str(data.get("intent_id", "")),
+            plan_revision=int(data.get("plan_revision", 0)),
+            authorized_tools=frozenset(data.get("authorized_tools", [])),
+            authorized_paths=frozenset(data.get("authorized_paths", [])),
+            max_steps_authorized=int(data.get("max_steps_authorized", 10)),
+            authorized_at=str(data.get("authorized_at", datetime.now(timezone.utc).isoformat())),
+        )
+
+
+
+@dataclass(frozen=True)
 class PlanAuthorizedScope:
     """
     Immutable authorization ceiling established upon human plan approval.
@@ -277,5 +318,6 @@ __all__ = [
     "PlanState",
     "PlanStepState",
     "PlanRevision",
+    "AuthorizedPlanScope",
     "PlanAuthorizedScope",
 ]

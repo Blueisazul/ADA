@@ -1,8 +1,15 @@
 import json
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
+from ada.core.models import (
+    canonicalize_payload,
+    CausalViolationError,
+    ExecutionAttempt,
+    TrajectoryEvent,
+    TrajectoryEventType,
+)
 from ada.domain.intent import ExecutionIntent
 from ada.domain.plan import StructuredPlan
 from ada.domain.session import SessionState
@@ -30,21 +37,60 @@ class SQLiteSessionStore:
             cols = [row[1] for row in db.execute("PRAGMA table_info(sessions)").fetchall()]
             if "metadata_json" not in cols:
                 db.execute("ALTER TABLE sessions ADD COLUMN metadata_json TEXT")
+
+            # 0.5-G.2 Durable Execution Trajectory Tables
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS execution_attempts (
+                    execution_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    intent_id TEXT NOT NULL,
+                    plan_id TEXT NOT NULL,
+                    plan_revision INTEGER NOT NULL DEFAULT 1,
+                    step_id TEXT NOT NULL,
+                    step_attempt INTEGER NOT NULL DEFAULT 1,
+                    action_id TEXT NOT NULL,
+                    approved_request_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    metadata_json TEXT,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE RESTRICT
+                );
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS idx_attempts_session ON execution_attempts(session_id);")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_attempts_step ON execution_attempts(plan_id, step_id);")
+
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS execution_trajectory (
+                    event_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    action_id TEXT,
+                    execution_id TEXT,
+                    sequence_number INTEGER NOT NULL,
+                    causal_parent_id TEXT,
+                    causal_root_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    FOREIGN KEY(execution_id) REFERENCES execution_attempts(execution_id) ON DELETE RESTRICT,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE RESTRICT,
+                    UNIQUE(session_id, sequence_number),
+                    UNIQUE(session_id, idempotency_key)
+                );
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS idx_trajectory_session_seq ON execution_trajectory(session_id, sequence_number ASC);")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_trajectory_execution ON execution_trajectory(execution_id);")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_trajectory_causal ON execution_trajectory(causal_root_id);")
+
             db.commit()
         finally:
             db.close()
 
     def _prepare_metadata_for_storage(self, state: SessionState) -> Dict[str, Any]:
-        """
-        Prepares a JSON-serializable metadata dict from SessionState.
-        Explicitly purges any runtime AuthorizedPlanScope to enforce authority boundaries.
-        """
         raw_meta = dict(getattr(state, "metadata", {}) or {})
-
-        # Strip forbidden authority keys
         meta = {k: v for k, v in raw_meta.items() if k not in FORBIDDEN_SCOPE_KEYS}
 
-        # Handle ExecutionIntent
         intent_obj = getattr(state, "execution_intent", None) or meta.get("execution_intent")
         if isinstance(intent_obj, ExecutionIntent):
             meta["execution_intent"] = intent_obj.to_dict()
@@ -54,11 +100,9 @@ class SQLiteSessionStore:
             except Exception:
                 meta.pop("execution_intent", None)
 
-        # Handle StructuredPlan
         plan_obj = getattr(state, "active_plan", None) or meta.get("active_plan")
         if isinstance(plan_obj, StructuredPlan):
             plan_dict = plan_obj.to_dict()
-            # Canonical relationship: do NOT duplicate full ExecutionIntent inside plan dictionary in SQLite
             if "execution_intent" in plan_dict and "execution_intent" in meta:
                 plan_dict.pop("execution_intent", None)
             meta["active_plan"] = plan_dict
@@ -72,7 +116,6 @@ class SQLiteSessionStore:
             except Exception:
                 meta.pop("active_plan", None)
 
-        # Final purge of forbidden scope keys inside nested dicts if any
         meta = {k: v for k, v in meta.items() if k not in FORBIDDEN_SCOPE_KEYS}
         return meta
 
@@ -124,17 +167,11 @@ class SQLiteSessionStore:
             except Exception:
                 meta_dict = {}
 
-        # Hydrate domain objects safely
         session_state = SessionState(session_id=session_id, messages=messages, metadata=meta_dict)
         self._hydrate_session_state(session_state)
         return Session(session_id=session_id, state=session_state)
 
     def _hydrate_session_state(self, state: SessionState) -> None:
-        """
-        Hydrates ExecutionIntent and StructuredPlan from metadata_dict.
-        Re-establishes canonical execution_intent link if intent_ids match.
-        Fails safely on corrupt or missing data.
-        """
         meta = state.metadata
         intent_obj: Optional[ExecutionIntent] = None
         raw_intent = meta.get("execution_intent")
@@ -167,3 +204,351 @@ class SQLiteSessionStore:
             db.close()
         return [row[0] for row in rows]
 
+    # ============================================================================
+    # 0.5-G.2 Durable Execution Trajectory & Attempt Primitives
+    # ============================================================================
+
+    def save_execution_attempt(self, attempt: ExecutionAttempt) -> None:
+        db = sqlite3.connect(self.path)
+        try:
+            meta_json = json.dumps(attempt.metadata) if attempt.metadata else None
+            db.execute(
+                """
+                INSERT OR REPLACE INTO execution_attempts (
+                    execution_id, session_id, intent_id, plan_id, plan_revision,
+                    step_id, step_attempt, action_id, approved_request_id,
+                    created_at, updated_at, status, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    attempt.execution_id,
+                    attempt.session_id,
+                    attempt.intent_id,
+                    attempt.plan_id,
+                    attempt.plan_revision,
+                    attempt.step_id,
+                    attempt.step_attempt,
+                    attempt.action_id,
+                    attempt.approved_request_id,
+                    attempt.created_at,
+                    attempt.updated_at,
+                    attempt.status,
+                    meta_json,
+                ),
+            )
+            db.commit()
+        finally:
+            db.close()
+
+    def get_execution_attempt(self, execution_id: str) -> Optional[ExecutionAttempt]:
+        db = sqlite3.connect(self.path)
+        try:
+            row = db.execute(
+                """
+                SELECT execution_id, session_id, intent_id, plan_id, plan_revision,
+                       step_id, step_attempt, action_id, approved_request_id,
+                       created_at, updated_at, status, metadata_json
+                FROM execution_attempts WHERE execution_id = ?
+                """,
+                (execution_id,),
+            ).fetchone()
+        finally:
+            db.close()
+
+        if not row:
+            return None
+
+        meta_dict = {}
+        if row[12]:
+            try:
+                meta_dict = json.loads(row[12])
+            except Exception:
+                meta_dict = {}
+
+        return ExecutionAttempt(
+            execution_id=row[0],
+            session_id=row[1],
+            intent_id=row[2],
+            plan_id=row[3],
+            plan_revision=row[4],
+            step_id=row[5],
+            step_attempt=row[6],
+            action_id=row[7],
+            approved_request_id=row[8],
+            created_at=row[9],
+            updated_at=row[10],
+            status=row[11],
+            metadata=meta_dict,
+        )
+
+    def list_execution_attempts(self, session_id: str) -> List[ExecutionAttempt]:
+        db = sqlite3.connect(self.path)
+        try:
+            rows = db.execute(
+                """
+                SELECT execution_id, session_id, intent_id, plan_id, plan_revision,
+                       step_id, step_attempt, action_id, approved_request_id,
+                       created_at, updated_at, status, metadata_json
+                FROM execution_attempts WHERE session_id = ? ORDER BY created_at ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        finally:
+            db.close()
+
+        attempts = []
+        for row in rows:
+            meta_dict = {}
+            if row[12]:
+                try:
+                    meta_dict = json.loads(row[12])
+                except Exception:
+                    meta_dict = {}
+            attempts.append(
+                ExecutionAttempt(
+                    execution_id=row[0],
+                    session_id=row[1],
+                    intent_id=row[2],
+                    plan_id=row[3],
+                    plan_revision=row[4],
+                    step_id=row[5],
+                    step_attempt=row[6],
+                    action_id=row[7],
+                    approved_request_id=row[8],
+                    created_at=row[9],
+                    updated_at=row[10],
+                    status=row[11],
+                    metadata=meta_dict,
+                )
+            )
+        return attempts
+
+    def update_execution_attempt_status(self, execution_id: str, status: str, updated_at: Optional[str] = None) -> None:
+        """
+        Updates the cached status column of an ExecutionAttempt.
+        NOTE: ExecutionAttempt.status is a DERIVED PROJECTION.
+        The historical single source of truth remains execution_trajectory.
+        """
+        from datetime import datetime, timezone
+        ts = updated_at or datetime.now(timezone.utc).isoformat()
+        db = sqlite3.connect(self.path)
+        try:
+            db.execute(
+                "UPDATE execution_attempts SET status = ?, updated_at = ? WHERE execution_id = ?",
+                (status, ts, execution_id),
+            )
+            db.commit()
+        finally:
+            db.close()
+
+    def append_trajectory_event(self, event: TrajectoryEvent) -> TrajectoryEvent:
+        """
+        Atomically appends a TrajectoryEvent to execution_trajectory.
+
+        Guarantees:
+        - Atomic transaction using BEGIN IMMEDIATE.
+        - Monotonic sequence allocation per session: (SELECT COALESCE(MAX(sequence_number), 0) + 1).
+        - Idempotency per session_id + idempotency_key:
+          * Same key + same semantic payload -> returns existing persisted event.
+          * Same key + conflicting semantic payload -> raises CausalViolationError.
+        """
+        db = sqlite3.connect(self.path, timeout=30.0)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+
+            # Check if idempotency key already exists for this session
+            existing_row = db.execute(
+                """
+                SELECT event_id, session_id, action_id, execution_id, sequence_number,
+                       causal_parent_id, causal_root_id, event_type, payload_json,
+                       idempotency_key, timestamp
+                FROM execution_trajectory
+                WHERE session_id = ? AND idempotency_key = ?
+                """,
+                (event.session_id, event.idempotency_key),
+            ).fetchone()
+
+            if existing_row:
+                # Deserialize existing payload
+                try:
+                    existing_payload = json.loads(existing_row[8])
+                except Exception:
+                    existing_payload = {}
+
+                # Check semantic identity match
+                existing_type = existing_row[7]
+                existing_action = existing_row[2]
+                existing_exec = existing_row[3]
+
+                type_matches = (existing_type == (event.event_type.value if isinstance(event.event_type, TrajectoryEventType) else str(event.event_type)))
+                action_matches = (existing_action == event.action_id)
+                exec_matches = (existing_exec == event.execution_id)
+                payload_matches = (canonicalize_payload(existing_payload) == canonicalize_payload(event.payload))
+
+                if type_matches and action_matches and exec_matches and payload_matches:
+                    db.commit()
+                    return TrajectoryEvent(
+                        event_id=existing_row[0],
+                        session_id=existing_row[1],
+                        action_id=existing_row[2],
+                        execution_id=existing_row[3],
+                        sequence_number=existing_row[4],
+                        causal_parent_id=existing_row[5],
+                        causal_root_id=existing_row[6],
+                        event_type=TrajectoryEventType(existing_row[7]),
+                        payload=existing_payload,
+                        idempotency_key=existing_row[9],
+                        timestamp=existing_row[10],
+                    )
+                else:
+                    db.rollback()
+                    raise CausalViolationError(
+                        f"Idempotency conflict for session '{event.session_id}' and key '{event.idempotency_key}': "
+                        "submitted event payload or metadata differs from persisted event."
+                    )
+
+            # Sequence allocation per session
+            seq_row = db.execute(
+                "SELECT COALESCE(MAX(sequence_number), 0) + 1 FROM execution_trajectory WHERE session_id = ?",
+                (event.session_id,),
+            ).fetchone()
+            allocated_seq = seq_row[0] if seq_row else 1
+
+            event_type_str = event.event_type.value if isinstance(event.event_type, TrajectoryEventType) else str(event.event_type)
+            payload_json = canonicalize_payload(event.payload).decode('utf-8')
+
+            db.execute(
+                """
+                INSERT INTO execution_trajectory (
+                    event_id, session_id, action_id, execution_id, sequence_number,
+                    causal_parent_id, causal_root_id, event_type, payload_json,
+                    idempotency_key, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event.event_id,
+                    event.session_id,
+                    event.action_id,
+                    event.execution_id,
+                    allocated_seq,
+                    event.causal_parent_id,
+                    event.causal_root_id,
+                    event_type_str,
+                    payload_json,
+                    event.idempotency_key,
+                    event.timestamp,
+                ),
+            )
+            db.commit()
+
+            # Return event with allocated sequence_number
+            return TrajectoryEvent(
+                event_id=event.event_id,
+                session_id=event.session_id,
+                action_id=event.action_id,
+                execution_id=event.execution_id,
+                sequence_number=allocated_seq,
+                causal_parent_id=event.causal_parent_id,
+                causal_root_id=event.causal_root_id,
+                event_type=event.event_type,
+                payload=dict(event.payload),
+                idempotency_key=event.idempotency_key,
+                timestamp=event.timestamp,
+            )
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def get_trajectory(self, session_id: str) -> List[TrajectoryEvent]:
+        """
+        Retrieves all trajectory events for session_id ordered strictly by sequence_number ASC.
+        """
+        db = sqlite3.connect(self.path)
+        try:
+            rows = db.execute(
+                """
+                SELECT event_id, session_id, action_id, execution_id, sequence_number,
+                       causal_parent_id, causal_root_id, event_type, payload_json,
+                       idempotency_key, timestamp
+                FROM execution_trajectory
+                WHERE session_id = ?
+                ORDER BY sequence_number ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        finally:
+            db.close()
+
+        events = []
+        for row in rows:
+            try:
+                payload = json.loads(row[8]) if row[8] else {}
+            except Exception:
+                payload = {}
+
+            events.append(
+                TrajectoryEvent(
+                    event_id=row[0],
+                    session_id=row[1],
+                    action_id=row[2],
+                    execution_id=row[3],
+                    sequence_number=row[4],
+                    causal_parent_id=row[5],
+                    causal_root_id=row[6],
+                    event_type=TrajectoryEventType(row[7]),
+                    payload=payload,
+                    idempotency_key=row[9],
+                    timestamp=row[10],
+                )
+            )
+        return events
+
+    def get_trajectory_event(self, event_id: str) -> Optional[TrajectoryEvent]:
+        db = sqlite3.connect(self.path)
+        try:
+            row = db.execute(
+                """
+                SELECT event_id, session_id, action_id, execution_id, sequence_number,
+                       causal_parent_id, causal_root_id, event_type, payload_json,
+                       idempotency_key, timestamp
+                FROM execution_trajectory
+                WHERE event_id = ?
+                """,
+                (event_id,),
+            ).fetchone()
+        finally:
+            db.close()
+
+        if not row:
+            return None
+
+        try:
+            payload = json.loads(row[8]) if row[8] else {}
+        except Exception:
+            payload = {}
+
+        return TrajectoryEvent(
+            event_id=row[0],
+            session_id=row[1],
+            action_id=row[2],
+            execution_id=row[3],
+            sequence_number=row[4],
+            causal_parent_id=row[5],
+            causal_root_id=row[6],
+            event_type=TrajectoryEventType(row[7]),
+            payload=payload,
+            idempotency_key=row[9],
+            timestamp=row[10],
+        )
+
+    def archive_session(self, session_id: str) -> None:
+        """
+        Sets operational state of session to ARCHIVED in session metadata.
+        Preserves all execution_trajectory rows intact.
+        """
+        session = self.load(session_id)
+        if session and session.state:
+            session.state.metadata["status"] = "ARCHIVED"
+            self.save(session)

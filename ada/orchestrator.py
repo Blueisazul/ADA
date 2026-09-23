@@ -14,6 +14,7 @@ from ada.planning.models import (
     PlanStepState,
     PlanStep,
     StructuredPlan,
+    AuthorizedPlanScope,
     PlanAuthorizedScope,
 )
 from ada.planning.planner import QwenPlanner, StructuredPlanner
@@ -203,6 +204,7 @@ class PlanDrivenOrchestrator:
         if self.event_stream is None and self.pending_approval_store and getattr(self.pending_approval_store, "event_stream", None):
             self.event_stream = self.pending_approval_store.event_stream
         self.MUTATING_TOOLS = MUTATING_TOOLS
+        self.active_scope: Optional[AuthorizedPlanScope] = None
 
     def _emit(self, event_type: EventType, session_id: str, payload: Dict[str, Any]) -> None:
         if self.event_stream:
@@ -593,6 +595,7 @@ class PlanDrivenOrchestrator:
                 plan_id=current_plan.plan_id,
             )
 
+        self.active_scope = active_scope
         current_plan.state = PlanState.RUNNING
         self._emit(EventType.STATE_CHANGE, session_id, {
             "plan_state": current_plan.state.value,
@@ -812,8 +815,8 @@ class PlanDrivenOrchestrator:
         reason: str,
         session_id: str,
         execution_intent: Optional[ExecutionIntent],
-        active_scope: Optional[PlanAuthorizedScope],
-    ) -> Tuple[StructuredPlan, Optional[PlanAuthorizedScope], bool]:
+        active_scope: Optional[AuthorizedPlanScope],
+    ) -> Tuple[StructuredPlan, Optional[AuthorizedPlanScope], bool]:
         """
         Unified replan handler enforcing Scope Authorization and ExecutionIntent bounds.
         Returns: (revised_plan, updated_or_current_scope, can_continue)

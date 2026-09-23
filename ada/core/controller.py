@@ -19,6 +19,7 @@ from ada.events.models import Event
 from ada.events.stream import EventStream, SubscriptionHandle
 from ada.events.types import EventType
 from ada.orchestrator import PlanDrivenOrchestrator
+from ada.planning.models import PlanState
 from ada.runtime.action import AgentAction
 from ada.security.modes import ModeRegistry
 from ada.sessions.models import Session
@@ -145,6 +146,7 @@ class HostController:
 
         if existing_session is not None:
             session = existing_session
+            self._recover_session_authorization(session)
         else:
             sid = session_id or uuid.uuid4().hex
             session = Session(session_id=sid, messages=[], workspace_path=str(self.workspace))
@@ -235,6 +237,7 @@ class HostController:
             loaded = self.session_store.load(session_id)
             if loaded is None:
                 raise ValueError(f"Session not found: {session_id}")
+            self._recover_session_authorization(loaded)
             state = AgentState()
             state.session_id = session_id
             state.messages = list(loaded.messages)
@@ -344,11 +347,198 @@ class HostController:
             session, _ = self._active_sessions.pop(session_id)
             self.session_store.save(session)
 
+    def _recover_session_authorization(self, session: Session) -> Optional[Any]:
+        """
+        Controlled Session Authorization Recovery Protocol (A.2.3-B.3).
+        Enforces strict separation: RESTORE -> AUTHORIZE -> APPROVE -> RESUME.
+        Performs structural, identity, and workspace eligibility checks.
+        Mints fresh AuthorizedPlanScope via PlanValidator.authorize() when eligible.
+        """
+        if session is None or session.state is None:
+            if hasattr(self.orchestrator, "active_scope"):
+                self.orchestrator.active_scope = None
+            return None
+
+        state = session.state
+        plan = state.active_plan
+        intent = state.execution_intent
+
+        # 4.1 Legacy session / no execution state -> RESTORE YES, EXECUTION NONE, SCOPE NONE, RESUME NO
+        if plan is None and intent is None:
+            if hasattr(self.orchestrator, "active_scope"):
+                self.orchestrator.active_scope = None
+            return None
+
+        # 4.2 / T2 Missing Execution Intent when plan is present -> Fail closed
+        if plan is not None and intent is None:
+            plan.state = PlanState.FAILED
+            plan.metadata["cancellation_reason"] = "MISSING_EXECUTION_INTENT"
+            if hasattr(self.orchestrator, "active_scope"):
+                self.orchestrator.active_scope = None
+            self.session_store.save(session)
+            return None
+
+        # 4.2 / T3 Identity mismatch (plan.intent_id != intent.intent_id) -> Fail closed
+        if plan is not None and intent is not None:
+            plan_intent_id = getattr(plan, "intent_id", None)
+            intent_intent_id = getattr(intent, "intent_id", None)
+            if not plan_intent_id or not intent_intent_id or plan_intent_id != intent_intent_id:
+                plan.state = PlanState.FAILED
+                plan.metadata["cancellation_reason"] = "IDENTITY_MISMATCH"
+                if hasattr(self.orchestrator, "active_scope"):
+                    self.orchestrator.active_scope = None
+                self.session_store.save(session)
+                return None
+
+        # 11 / T15 / T16 Workspace Eligibility check
+        persisted_ws = (
+            getattr(session.state, "workspace_path", "")
+            or getattr(session.state.metadata, "get", lambda k, d="": "")("workspace_path", "")
+            or getattr(session, "workspace_path", "")
+            or ""
+        ).strip()
+        ws_eligible = True
+        if persisted_ws:
+            try:
+                res_persisted = Path(persisted_ws).resolve()
+                res_current = Path(self.workspace).resolve()
+                if res_persisted != res_current or not res_persisted.exists() or not res_persisted.is_dir():
+                    ws_eligible = False
+            except Exception:
+                ws_eligible = False
+        else:
+            try:
+                res_current = Path(self.workspace).resolve()
+                if not res_current.exists() or not res_current.is_dir():
+                    ws_eligible = False
+            except Exception:
+                ws_eligible = False
+
+        if plan is not None and not ws_eligible:
+            if plan.state in (
+                PlanState.VALIDATED,
+                PlanState.RUNNING,
+                PlanState.REPLANNING,
+                PlanState.BLOCKED,
+                PlanState.WAITING_FOR_APPROVAL,
+            ):
+                plan.state = PlanState.FAILED
+                plan.metadata["cancellation_reason"] = "WORKSPACE_UNAVAILABLE"
+            if hasattr(self.orchestrator, "active_scope"):
+                self.orchestrator.active_scope = None
+            self.session_store.save(session)
+            return None
+
+        # 5 / T4, T5, T6 Terminal Plans (COMPLETED, FAILED, CANCELLED) -> Historical, SCOPE NONE
+        if plan.state in (PlanState.COMPLETED, PlanState.FAILED, PlanState.CANCELLED):
+            if hasattr(self.orchestrator, "active_scope"):
+                self.orchestrator.active_scope = None
+            return None
+
+        # 6 / T7, T8 Interrupted Execution (RUNNING, REPLANNING) -> FAILED with PROCESS_INTERRUPTED_AT_SHUTDOWN
+        if plan.state in (PlanState.RUNNING, PlanState.REPLANNING):
+            plan.state = PlanState.FAILED
+            plan.metadata["cancellation_reason"] = "PROCESS_INTERRUPTED_AT_SHUTDOWN"
+            if hasattr(self.orchestrator, "active_scope"):
+                self.orchestrator.active_scope = None
+            self.session_store.save(session)
+            return None
+
+        # 8 / T10 DRAFT plan with 0 or more steps -> RESTORE YES, AUTHORIZATION NO, RESUME NO
+        if plan.state == PlanState.DRAFT:
+            if hasattr(self.orchestrator, "active_scope"):
+                self.orchestrator.active_scope = None
+            return None
+
+        # 7, 9, 10 / T9, T11, T12, T13, T14 Resumable candidate (VALIDATED, BLOCKED, WAITING_FOR_APPROVAL)
+        if plan.state in (PlanState.VALIDATED, PlanState.BLOCKED, PlanState.WAITING_FOR_APPROVAL):
+            validator = getattr(self.orchestrator, "validator", None)
+            if not validator:
+                plan.state = PlanState.FAILED
+                plan.metadata["cancellation_reason"] = "VALIDATOR_UNAVAILABLE"
+                if hasattr(self.orchestrator, "active_scope"):
+                    self.orchestrator.active_scope = None
+                self.session_store.save(session)
+                return None
+
+            try:
+                fresh_scope = validator.authorize(plan, intent)
+            except Exception as auth_err:
+                plan.state = PlanState.FAILED
+                plan.metadata["cancellation_reason"] = f"RECOVERY_AUTHORIZATION_FAILED: {auth_err}"
+                if hasattr(self.orchestrator, "active_scope"):
+                    self.orchestrator.active_scope = None
+                self.session_store.save(session)
+                return None
+
+            if hasattr(self.orchestrator, "active_scope"):
+                self.orchestrator.active_scope = fresh_scope
+
+            # 10 / T13, T14 WAITING_FOR_APPROVAL handling: request fresh approval in store idempotently
+            if plan.state == PlanState.WAITING_FOR_APPROVAL:
+                if self.pending_approval_store:
+                    from ada.tools.approvals import PendingApproval, ApprovalTarget, ApprovalState
+                    existing_reqs = self.pending_approval_store.get_pending_requests(session.session_id)
+                    matching_req = None
+                    for r in existing_reqs:
+                        if (
+                            getattr(r, "target_type", None) == ApprovalTarget.PLAN
+                            and getattr(r, "target_name", None) == plan.plan_id
+                            and getattr(r, "status", None) == ApprovalState.PENDING
+                        ):
+                            matching_req = r
+                            break
+
+                    if matching_req:
+                        plan.metadata["approval_request_id"] = matching_req.request_id
+                    else:
+                        req_id = f"appr_plan_{uuid.uuid4().hex[:8]}"
+                        target_paths = list(getattr(plan, "target_files", []) or [])
+                        for step in plan.steps:
+                            for p in getattr(step, "affected_paths", []):
+                                p_str = str(p)
+                                if p_str not in target_paths:
+                                    target_paths.append(p_str)
+                        plan_details = {
+                            "plan_id": plan.plan_id,
+                            "goal": plan.goal,
+                            "target_paths": target_paths,
+                            "steps_summary": [
+                                {
+                                    "id": step.id,
+                                    "objective": step.objective,
+                                    "allowed_tools": list(step.allowed_tools),
+                                    "affected_paths": list(getattr(step, "affected_paths", [])),
+                                }
+                                for step in plan.steps
+                            ],
+                        }
+                        pending_req = PendingApproval(
+                            request_id=req_id,
+                            target_type=ApprovalTarget.PLAN,
+                            target_name=plan.plan_id,
+                            details=plan_details,
+                            session_id=session.session_id,
+                            status=ApprovalState.PENDING,
+                        )
+                        lock = getattr(self.pending_approval_store, "_lock", None)
+                        if lock:
+                            with lock:
+                                self.pending_approval_store._pending[req_id] = pending_req
+                        plan.metadata["approval_request_id"] = req_id
+
+            return fresh_scope
+
+        return None
+
     def get_session(self, session_id: str) -> Optional[SessionState]:
         if session_id in self._active_sessions:
             return self._active_sessions[session_id][0].state
         loaded = self.session_store.load(session_id)
-        return loaded.state if loaded else None
+        if loaded:
+            self._recover_session_authorization(loaded)
+            return loaded.state
+        return None
 
     def list_sessions(self) -> List[str]:
         return self.session_store.list_ids()

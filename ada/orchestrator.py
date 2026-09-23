@@ -186,6 +186,7 @@ class PlanDrivenOrchestrator:
         event_stream: Optional[Any] = None,
         checkpoint_manager: Optional[Any] = None,
         pending_approval_store: Optional[Any] = None,
+        context_engine: Optional[Any] = None,
     ) -> None:
         self.planner = planner
         self.agent_loop = agent_loop
@@ -196,6 +197,13 @@ class PlanDrivenOrchestrator:
         self.event_stream = event_stream
         self.checkpoint_manager = checkpoint_manager
         self.pending_approval_store = pending_approval_store
+        self.context_engine = context_engine
+        if self.context_engine is None:
+            try:
+                from ada.context.engine import ContextEngine
+                self.context_engine = ContextEngine()
+            except Exception:
+                self.context_engine = None
         if self.pending_approval_store is None and hasattr(self.agent_loop, "dispatcher") and self.agent_loop.dispatcher:
             approvals = getattr(self.agent_loop.dispatcher, "approvals", None)
             self.pending_approval_store = getattr(approvals, "store", None)
@@ -357,16 +365,37 @@ class PlanDrivenOrchestrator:
         if state and (not state.messages or state.messages[-1].get("content") != objective):
             state.messages.append({"role": "user", "content": objective})
 
+        # Single Context Owner: Build initial ContextQuery and CompactContext
+        repo_map_text = ""
+        if getattr(self, "context_engine", None):
+            try:
+                from ada.context.models import ContextQuery
+                c_query = ContextQuery(query=objective, workspace_root=self.workspace, max_tokens=1024)
+                compact_ctx = self.context_engine.build_context(c_query)
+                repo_map_text = compact_ctx.repo_map_text
+            except Exception:
+                repo_map_text = ""
+
+        if extra_context and repo_map_text:
+            planner_extra_context = f"{extra_context}\n\n{repo_map_text}"
+        elif repo_map_text:
+            planner_extra_context = repo_map_text
+        else:
+            planner_extra_context = extra_context
+
         # Phase 1: Plan generation under execution_intent constraints
         import inspect
+        accepts_intent = False
         try:
             plan_params = inspect.signature(self.planner.plan).parameters
-            if "execution_intent" in plan_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in plan_params.values()):
-                initial_plan = self.planner.plan(objective, extra_context=extra_context, execution_intent=execution_intent)
-            else:
-                initial_plan = self.planner.plan(objective, extra_context=extra_context)
-        except (TypeError, ValueError):
-            initial_plan = self.planner.plan(objective, extra_context=extra_context)
+            accepts_intent = "execution_intent" in plan_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in plan_params.values())
+        except Exception:
+            accepts_intent = False
+
+        if accepts_intent:
+            initial_plan = self.planner.plan(objective, extra_context=planner_extra_context, execution_intent=execution_intent)
+        else:
+            initial_plan = self.planner.plan(objective, extra_context=planner_extra_context)
 
         # Defensive enforcement: LLM / Dummy planners cannot relax ExecutionIntent restrictions
         if execution_intent and (execution_intent.read_only or not execution_intent.mutation_allowed):
@@ -635,7 +664,19 @@ class PlanDrivenOrchestrator:
             step_baseline = self._capture_step_baseline(current_step)
 
             # 1. EXECUTE via AgentLoop
-            agent_output = self.agent_loop.run(current_step.objective, state=state)
+            import inspect
+            accepts_project_ctx = False
+            try:
+                target_fn = getattr(self.agent_loop.run, "side_effect", None) or self.agent_loop.run
+                loop_params = inspect.signature(target_fn).parameters
+                accepts_project_ctx = "project_context" in loop_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in loop_params.values())
+            except Exception:
+                accepts_project_ctx = False
+
+            if accepts_project_ctx:
+                agent_output = self.agent_loop.run(current_step.objective, state=state, project_context=repo_map_text)
+            else:
+                agent_output = self.agent_loop.run(current_step.objective, state=state)
 
             # Check if AgentLoop terminated prematurely with error
             if hasattr(self.agent_loop, "_active_state") and self.agent_loop._active_state:

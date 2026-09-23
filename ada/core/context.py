@@ -105,6 +105,26 @@ class ContextBuilder:
         self.max_context_chars = max_context_chars
         self.max_evidence_chars = max_evidence_chars
 
+    def build_context_summary(self, query: str = "") -> str:
+        """
+        Delegates to ContextEngine to generate a compact, bounded RepoMap summary.
+        Acts as a compatibility adapter for StructuredPlanner and legacy callers.
+        """
+        try:
+            from ada.context.engine import ContextEngine
+            from ada.context.models import ContextQuery
+
+            engine = ContextEngine()
+            c_query = ContextQuery(
+                query=query,
+                workspace_root=self.workspace,
+                max_tokens=1024,
+            )
+            compact_ctx = engine.build_context(c_query)
+            return compact_ctx.repo_map_text
+        except Exception:
+            return ""
+
     def build_context(
         self,
         request: ContextRequest,

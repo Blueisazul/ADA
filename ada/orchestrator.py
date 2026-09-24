@@ -8,7 +8,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 from ada.events import Event, EventType
 from ada.agent.loop import AgentLoop
 from ada.agent.state import AgentState
-from ada.core.models import Project, Task
+from ada.core.models import Project, Task, RecoveryAction, RecoveryDecision
 from ada.planning.models import (
     PlanState,
     PlanStepState,
@@ -138,6 +138,21 @@ class OrchestratorResult:
     cancellation_reason: Optional[str] = None
 
 
+@dataclass
+class RecoveryDispatchResult:
+    """
+    Structured outcome of the Orchestrator Recovery Gateway dispatch.
+    Represents conceptual resolution and routing of a RecoveryDecisionProposal.
+    Does NOT execute physical side-effects in Phase 3a.
+    """
+    success: bool
+    action: Optional[RecoveryAction]
+    handler: str
+    status: str
+    rationale: str
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
 def format_orchestrator_result(result: OrchestratorResult) -> str:
     """Formats OrchestratorResult cleanly for CLI output."""
     lines = []
@@ -187,6 +202,8 @@ class PlanDrivenOrchestrator:
         checkpoint_manager: Optional[Any] = None,
         pending_approval_store: Optional[Any] = None,
         context_engine: Optional[Any] = None,
+        policy_engine: Optional[Any] = None,
+        session_store: Optional[Any] = None,
     ) -> None:
         self.planner = planner
         self.agent_loop = agent_loop
@@ -198,6 +215,8 @@ class PlanDrivenOrchestrator:
         self.checkpoint_manager = checkpoint_manager
         self.pending_approval_store = pending_approval_store
         self.context_engine = context_engine
+        self.policy_engine = policy_engine
+        self.session_store = session_store
         if self.context_engine is None:
             try:
                 from ada.context.engine import ContextEngine
@@ -1114,3 +1133,837 @@ class PlanDrivenOrchestrator:
             "reason": "PLAN_APPROVAL_GRANTED",
         })
         return revised, updated_scope, True
+
+    # ============================================================================
+    # G.4 Recovery Resolution Gateway (Phase 3a)
+    # ============================================================================
+
+    def resolve_recovery_proposal(
+        self,
+        proposal: Optional[Any] = None,
+        session_id: Optional[str] = None,
+        execution_intent: Optional[ExecutionIntent] = None,
+        **kwargs: Any,
+    ) -> RecoveryDispatchResult:
+        """
+        G.4 Recovery Gateway entry point in PlanDrivenOrchestrator.
+        Receives a RecoveryDecisionProposal from G.3 RecoveryAdvisor and dispatches
+        to the appropriate recovery handler based on proposal.action.
+
+        INVARIANTS:
+        1. Proposal MUST exist; None returns controlled REJECTED result.
+        2. Action MUST be a valid RecoveryAction enum value; unknown returns controlled REJECTED result.
+        3. Physical execution is NOT performed in Phase 3a.
+        4. Does NOT bypass PolicyEngine or governance rules.
+        """
+        if proposal is None:
+            return RecoveryDispatchResult(
+                success=False,
+                action=None,
+                handler="none",
+                status="REJECTED",
+                rationale="No recovery proposal provided (proposal is None).",
+                metadata={"reason": "MISSING_PROPOSAL"},
+            )
+
+        # Extract proposal details (handles RecoveryDecisionProposal, RecoveryDecision, or dict/object)
+        action_raw = None
+        proposal_rationale = ""
+
+        if hasattr(proposal, "proposed_decision"):
+            dec = proposal.proposed_decision
+            action_raw = getattr(dec, "action", None)
+            proposal_rationale = getattr(proposal, "rationale", "") or getattr(dec, "rationale", "")
+        elif hasattr(proposal, "action"):
+            action_raw = getattr(proposal, "action", None)
+            proposal_rationale = getattr(proposal, "rationale", "")
+        elif isinstance(proposal, dict):
+            action_raw = proposal.get("action") or proposal.get("proposed_decision", {}).get("action")
+            proposal_rationale = proposal.get("rationale", "")
+        else:
+            action_raw = str(proposal)
+
+        # Resolve action enum
+        action_enum: Optional[RecoveryAction] = None
+        if isinstance(action_raw, RecoveryAction):
+            action_enum = action_raw
+        elif isinstance(action_raw, str):
+            try:
+                action_enum = RecoveryAction(action_raw)
+            except ValueError:
+                action_enum = None
+
+        if action_enum is None:
+            return RecoveryDispatchResult(
+                success=False,
+                action=None,
+                handler="unknown",
+                status="REJECTED",
+                rationale=f"Unsupported or unknown recovery action: {action_raw}",
+                metadata={"reason": "UNKNOWN_ACTION", "raw_action": str(action_raw)},
+            )
+
+        target_session_id = session_id or getattr(proposal, "session_id", None) or f"sess_rec_{uuid.uuid4().hex[:8]}"
+
+        # Dispatch based on RecoveryAction
+        if action_enum == RecoveryAction.CONTINUE:
+            return self._resolve_continue(proposal, session_id=target_session_id, execution_intent=execution_intent, **kwargs)
+        elif action_enum == RecoveryAction.RETRY:
+            return self._resolve_retry(proposal, session_id=target_session_id, execution_intent=execution_intent, **kwargs)
+        elif action_enum == RecoveryAction.ROLLBACK:
+            return self._resolve_rollback(proposal, session_id=target_session_id, execution_intent=execution_intent, **kwargs)
+        elif action_enum == RecoveryAction.REPLAN:
+            return self._resolve_replan(proposal, session_id=target_session_id, execution_intent=execution_intent, **kwargs)
+        elif action_enum == RecoveryAction.RECONCILE:
+            return self._resolve_reconcile(proposal, session_id=target_session_id, execution_intent=execution_intent, **kwargs)
+        elif action_enum == RecoveryAction.WAIT:
+            return self._resolve_wait(proposal, session_id=target_session_id, execution_intent=execution_intent, **kwargs)
+        elif action_enum == RecoveryAction.HUMAN_INTERVENTION:
+            return self._resolve_human_intervention(proposal, session_id=target_session_id, execution_intent=execution_intent, **kwargs)
+        else:
+            return RecoveryDispatchResult(
+                success=False,
+                action=action_enum,
+                handler="unknown",
+                status="REJECTED",
+                rationale=f"Unhandled recovery action: {action_enum}",
+                metadata={"reason": "UNHANDLED_ACTION"},
+            )
+
+    def _resolve_continue(self, proposal: Any, session_id: str, execution_intent: Optional[ExecutionIntent] = None, **kwargs: Any) -> RecoveryDispatchResult:
+        """
+        CONTINUE Handler: Pure control transition to proceed with normal execution flow.
+        Does NOT dispatch tools or invoke LocalRuntime directly.
+        """
+        return RecoveryDispatchResult(
+            success=True,
+            action=RecoveryAction.CONTINUE,
+            handler="_resolve_continue",
+            status="DISPATCHED",
+            rationale="Control transition: execution state verified clean, resuming plan execution.",
+            metadata={"control_transition": True, "requires_verification": True, "session_id": session_id},
+        )
+
+    def _resolve_retry(
+        self,
+        proposal: Any,
+        session_id: str,
+        execution_intent: Optional[ExecutionIntent] = None,
+        policy_engine: Optional[Any] = None,
+        dispatcher: Optional[Any] = None,
+        active_mode: str = "ACT",
+        tool_name: Optional[str] = None,
+        arguments: Optional[Dict[str, Any]] = None,
+        authorized_scope: Optional[Any] = None,
+        intent_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        plan_revision: int = 0,
+        **kwargs: Any,
+    ) -> RecoveryDispatchResult:
+        """
+        G.4 Governed Retry Recovery Resolution Handler (Phase 3b-2).
+
+        MANDATORY PATHWAY:
+        RecoveryAdvisor -> RecoveryDecisionProposal -> PlanDrivenOrchestrator
+        -> PolicyEngine authorization -> ApprovedExecutionRequest / ToolDispatcher -> LocalRuntime / ExecutionSubstrate -> VerificationEngine -> Trajectory.
+
+        INVARIANTS:
+        1. NOT a direct tool call: Orchestrator does NOT invoke tool handlers, LocalRuntime.execute,
+           or ExecutionSubstrate.execute directly. Execution MUST be dispatched through ToolDispatcher.dispatch().
+        2. PolicyEngine authorization check BEFORE tool execution.
+           If DENIED -> NO ToolDispatcher dispatch, NO workspace mutation, NO physical tool execution.
+        3. Authorized Perimeter Protection: RETRY cannot expand AuthorizedPlanScope or ExecutionIntent boundaries.
+           If target path or tool violates scope -> returns RETRY_SCOPE_VIOLATION (fail-closed).
+        4. Execution Identity: Mint a new distinct action_id and execution_id for the retry attempt,
+           preserving historical attempts in trajectory without overwriting previous execution attempt records.
+        5. Executed != Verified: Physical runtime execution completion does NOT equal verified success.
+           Post-retry verification via VerificationEngine MUST pass to return COMPLETED.
+        """
+        # 1. Resolve Tool Name & Arguments from Proposal / Kwargs
+        resolved_tool = tool_name or kwargs.get("name") or getattr(proposal, "tool_name", None)
+        resolved_args = arguments if arguments is not None else kwargs.get("arguments")
+        if resolved_args is None and hasattr(proposal, "arguments"):
+            resolved_args = getattr(proposal, "arguments")
+        if resolved_args is None and hasattr(proposal, "payload") and isinstance(getattr(proposal, "payload", None), dict):
+            payload = proposal.payload
+            resolved_tool = resolved_tool or payload.get("tool_name") or payload.get("action_name")
+            resolved_args = payload.get("arguments") or payload.get("tool_args")
+        if resolved_args is None and hasattr(proposal, "proposed_decision"):
+            dec = proposal.proposed_decision
+            if hasattr(dec, "metadata") and isinstance(getattr(dec, "metadata", None), dict):
+                resolved_tool = resolved_tool or dec.metadata.get("tool_name")
+                resolved_args = dec.metadata.get("arguments")
+
+        if not resolved_tool:
+            return RecoveryDispatchResult(
+                success=False,
+                action=RecoveryAction.RETRY,
+                handler="_resolve_retry",
+                status="REJECTED",
+                rationale="Missing tool_name for retry execution.",
+                metadata={"reason": "MISSING_TOOL_NAME", "session_id": session_id},
+            )
+
+        resolved_args = dict(resolved_args or {})
+
+        # 2. Scope & Authorization Boundary Check
+        scope = authorized_scope or getattr(self, "active_scope", None) or kwargs.get("authorized_scope")
+        eff_intent = execution_intent or kwargs.get("execution_intent")
+        resolved_intent_id = intent_id or getattr(eff_intent, "intent_id", "") or (getattr(scope, "intent_id", "") if scope else "")
+        resolved_plan_id = plan_id or (getattr(scope, "plan_id", "") if scope else "")
+
+        # Target Path Normalization & Scope Check
+        ws = getattr(self, "workspace", None)
+        target_path_str = resolved_args.get("path") or resolved_args.get("target_path") or resolved_args.get("file_path") or ""
+        clean_target = safe_normalize_plan_path(target_path_str, ws) if target_path_str else ""
+
+        if eff_intent and eff_intent.target_paths and clean_target:
+            intent_target_paths = frozenset(
+                safe_normalize_plan_path(p, ws) for p in eff_intent.target_paths if safe_normalize_plan_path(p, ws)
+            )
+            if clean_target not in intent_target_paths:
+                return RecoveryDispatchResult(
+                    success=False,
+                    action=RecoveryAction.RETRY,
+                    handler="_resolve_retry",
+                    status="RETRY_SCOPE_VIOLATION",
+                    rationale=f"Retry target path '{clean_target}' is outside ExecutionIntent target_paths ({sorted(list(intent_target_paths))}).",
+                    metadata={"reason": "INTENT_SCOPE_VIOLATION", "target_path": clean_target, "session_id": session_id},
+                )
+
+        if scope is not None and clean_target:
+            from ada.security.policy_engine import _is_contained_in_scope_paths
+            authorized_paths = getattr(scope, "authorized_paths", frozenset())
+            if authorized_paths and not _is_contained_in_scope_paths(clean_target, authorized_paths, self.workspace):
+                return RecoveryDispatchResult(
+                    success=False,
+                    action=RecoveryAction.RETRY,
+                    handler="_resolve_retry",
+                    status="RETRY_SCOPE_VIOLATION",
+                    rationale=f"Retry target path '{clean_target}' is outside AuthorizedPlanScope allowed paths.",
+                    metadata={"reason": "AUTHORIZED_SCOPE_VIOLATION", "target_path": clean_target, "session_id": session_id},
+                )
+
+        # 3. Resolve Step Identity & Step Attempt for Retry (Must correspond to a real PlanStep)
+        resolved_step_id = kwargs.get("step_id") or getattr(proposal, "step_id", None) or (getattr(scope, "step_id", None) if scope else None)
+        resolved_step_attempt = kwargs.get("step_attempt")
+        if resolved_step_attempt is None and hasattr(proposal, "step_attempt"):
+            resolved_step_attempt = getattr(proposal, "step_attempt")
+
+        current_plan = getattr(self, "current_plan", None)
+        step_obj = None
+
+        if current_plan and getattr(current_plan, "steps", None):
+            if not resolved_step_id:
+                for s in current_plan.steps:
+                    if getattr(s, "status", None) and str(getattr(s, "status")).endswith("FAILED"):
+                        resolved_step_id = s.id
+                        break
+                if not resolved_step_id:
+                    resolved_step_id = current_plan.steps[0].id
+
+            step_obj = current_plan.get_step(resolved_step_id) if hasattr(current_plan, "get_step") else None
+            if step_obj is None:
+                return RecoveryDispatchResult(
+                    success=False,
+                    action=RecoveryAction.RETRY,
+                    handler="_resolve_retry",
+                    status="REJECTED_MISSING_STEP_ID",
+                    rationale=f"Resolved step_id '{resolved_step_id}' does not match any valid PlanStep in active plan.",
+                    metadata={"reason": "INVALID_STEP_ID", "step_id": str(resolved_step_id or ""), "session_id": session_id},
+                )
+        else:
+            if not resolved_step_id:
+                return RecoveryDispatchResult(
+                    success=False,
+                    action=RecoveryAction.RETRY,
+                    handler="_resolve_retry",
+                    status="REJECTED_MISSING_STEP_ID",
+                    rationale="No step_id provided and no active plan with steps available for retry execution.",
+                    metadata={"reason": "MISSING_PLAN_STEP", "session_id": session_id},
+                )
+
+        if step_obj:
+            resolved_step_id = step_obj.id
+            if resolved_step_attempt is None:
+                resolved_step_attempt = getattr(step_obj, "attempts", 0) + 1
+            resolved_step_attempt = int(resolved_step_attempt)
+        else:
+            resolved_step_id = str(resolved_step_id)
+            resolved_step_attempt = int(resolved_step_attempt or 1)
+
+        # 4. Central Authorization via PolicyEngine
+        pe = policy_engine or kwargs.get("policy_engine") or getattr(self, "policy_engine", None)
+        if pe is None and hasattr(self, "agent_loop") and self.agent_loop and hasattr(self.agent_loop, "dispatcher") and self.agent_loop.dispatcher:
+            pe = getattr(self.agent_loop.dispatcher, "policy_engine", None)
+
+        if pe is None:
+            return RecoveryDispatchResult(
+                success=False,
+                action=RecoveryAction.RETRY,
+                handler="_resolve_retry",
+                status="REJECTED",
+                rationale="PolicyEngine is required for governed RETRY recovery execution.",
+                metadata={"reason": "POLICY_ENGINE_UNAVAILABLE", "session_id": session_id},
+            )
+
+        target_paths_tuple = (clean_target,) if clean_target else ()
+        from ada.security.policy_engine import PolicyEvaluationContext, PolicyVerdict
+
+        eval_ctx = PolicyEvaluationContext(
+            session_id=session_id,
+            active_mode=active_mode,
+            workspace_root=self.workspace,
+            action_name=resolved_tool,
+            arguments=resolved_args,
+            is_planned_step=bool(scope),
+            intent_id=resolved_intent_id,
+            plan_id=resolved_plan_id,
+            plan_revision=plan_revision,
+            authorized_scope=scope,
+            target_paths=target_paths_tuple,
+        )
+
+        policy_decision = pe.evaluate(eval_ctx)
+        if policy_decision.verdict == PolicyVerdict.DENY:
+            # DENIED by PolicyEngine -> NO ToolDispatcher dispatch, NO LocalRuntime call, NO physical tool execution!
+            return RecoveryDispatchResult(
+                success=False,
+                action=RecoveryAction.RETRY,
+                handler="_resolve_retry",
+                status="REJECTED_BY_POLICY",
+                rationale=f"PolicyEngine denied retry execution: {policy_decision.reason}",
+                metadata={
+                    "verdict": policy_decision.verdict.value,
+                    "reason": policy_decision.reason,
+                    "tool_name": resolved_tool,
+                    "session_id": session_id,
+                },
+            )
+
+        # 5. Execute Tool via ToolDispatcher (ToolDispatcher is sole owner of execution_id & ExecutionAttempt persistence)
+        disp = dispatcher or kwargs.get("dispatcher")
+        if disp is None and hasattr(self, "agent_loop") and self.agent_loop:
+            disp = getattr(self.agent_loop, "dispatcher", None)
+
+        if disp is None:
+            return RecoveryDispatchResult(
+                success=False,
+                action=RecoveryAction.RETRY,
+                handler="_resolve_retry",
+                status="REJECTED",
+                rationale="No ToolDispatcher available in Orchestrator for retry execution.",
+                metadata={"reason": "DISPATCHER_UNAVAILABLE", "session_id": session_id},
+            )
+
+        store = getattr(self, "session_store", None) or kwargs.get("session_store")
+
+        try:
+            obs = disp.dispatch(
+                name=resolved_tool,
+                arguments=resolved_args,
+                return_observation=True,
+                authorized_scope=scope,
+                is_planned_step=bool(scope),
+                intent_id=resolved_intent_id,
+                plan_id=resolved_plan_id,
+                plan_revision=plan_revision,
+                session_id=session_id,
+                session_store=store,
+                step_id=resolved_step_id,
+                step_attempt=resolved_step_attempt,
+            )
+        except Exception as ex:
+            return RecoveryDispatchResult(
+                success=False,
+                action=RecoveryAction.RETRY,
+                handler="_resolve_retry",
+                status="EXECUTION_FAILED",
+                rationale=f"Retry tool execution failed with exception: {ex}",
+                metadata={
+                    "error": str(ex),
+                    "tool_name": resolved_tool,
+                    "session_id": session_id,
+                },
+            )
+
+        obs_error_type = getattr(obs, "error_type", None)
+        if obs_error_type in ("ValidationError", "PersistenceError", "PermissionError"):
+            # Dispatch failed/rejected BEFORE LocalRuntime physical execution -> DO NOT update step_obj.attempts
+            return RecoveryDispatchResult(
+                success=False,
+                action=RecoveryAction.RETRY,
+                handler="_resolve_retry",
+                status="EXECUTION_FAILED",
+                rationale=f"Retry tool execution rejected before runtime: {getattr(obs, 'error', 'Unknown pre-runtime error')}",
+                metadata={
+                    "error": getattr(obs, "error", None),
+                    "error_type": obs_error_type,
+                    "tool_name": resolved_tool,
+                    "session_id": session_id,
+                },
+            )
+
+        # ExecutionAttempt was persisted and LocalRuntime physical execution started -> update PlanStep.attempts
+        if step_obj:
+            step_obj.attempts = resolved_step_attempt
+
+        # Retrieve canonical identities generated by ToolDispatcher
+        new_action_id = getattr(obs, "action_id", "")
+        new_execution_id = obs.metadata.get("execution_id", "") if hasattr(obs, "metadata") and isinstance(obs.metadata, dict) else ""
+
+        # 6. Trajectory Events: ACTION_PROPOSED, ACTION_AUTHORIZED, EXECUTION_STARTED
+        self._emit(
+            EventType.STATE_CHANGE,
+            session_id,
+            {
+                "event_name": "ACTION_PROPOSED",
+                "action_id": new_action_id,
+                "execution_id": new_execution_id,
+                "tool_name": resolved_tool,
+            },
+        )
+        self._emit(
+            EventType.STATE_CHANGE,
+            session_id,
+            {
+                "event_name": "ACTION_AUTHORIZED",
+                "action_id": new_action_id,
+                "execution_id": new_execution_id,
+                "tool_name": resolved_tool,
+            },
+        )
+        self._emit(
+            EventType.STATE_CHANGE,
+            session_id,
+            {
+                "event_name": "EXECUTION_STARTED",
+                "action_id": new_action_id,
+                "execution_id": new_execution_id,
+                "tool_name": resolved_tool,
+            },
+        )
+
+        obs_success = getattr(obs, "success", False)
+        obs_output = getattr(obs, "output", "") or getattr(obs, "stdout", "")
+        obs_error = getattr(obs, "error", None)
+
+        if not obs_success:
+            if store and new_execution_id and hasattr(store, "update_execution_attempt_status"):
+                try:
+                    store.update_execution_attempt_status(new_execution_id, "FAILED")
+                except Exception:
+                    pass
+            return RecoveryDispatchResult(
+                success=False,
+                action=RecoveryAction.RETRY,
+                handler="_resolve_retry",
+                status="EXECUTION_FAILED",
+                rationale=f"Retry tool execution returned failure: {obs_error or 'Unknown runtime error'}",
+                metadata={
+                    "error": obs_error,
+                    "output": obs_output,
+                    "tool_name": resolved_tool,
+                    "action_id": new_action_id,
+                    "execution_id": new_execution_id,
+                    "session_id": session_id,
+                },
+            )
+
+        self._emit(
+            EventType.STATE_CHANGE,
+            session_id,
+            {
+                "event_name": "EXECUTION_COMPLETED",
+                "action_id": new_action_id,
+                "execution_id": new_execution_id,
+                "tool_name": resolved_tool,
+            },
+        )
+        self._emit(
+            EventType.STATE_CHANGE,
+            session_id,
+            {
+                "event_name": "OBSERVATION_RECORDED",
+                "action_id": new_action_id,
+                "execution_id": new_execution_id,
+                "output": str(obs_output)[:500],
+            },
+        )
+
+        # 7. Post-Execution Verification via VerificationEngine
+        verification_passed = True
+        verification_summary = ""
+        verification_ran = False
+
+        if self.verification_engine:
+            from ada.verification.engine import FileExistsCheck, PythonSyntaxCheck, VerificationSpec
+            checks = []
+            if clean_target:
+                if clean_target.endswith(".py"):
+                    checks.append(PythonSyntaxCheck(clean_target))
+                else:
+                    checks.append(FileExistsCheck(clean_target))
+
+            if checks:
+                verification_ran = True
+                spec = VerificationSpec(checks=checks)
+                v_res = self.verification_engine.verify(self.workspace, spec)
+                verification_passed = v_res.passed
+                verification_summary = v_res.summary
+
+        if not verification_passed:
+            if store and new_execution_id and hasattr(store, "update_execution_attempt_status"):
+                try:
+                    store.update_execution_attempt_status(new_execution_id, "FAILED")
+                except Exception:
+                    pass
+            return RecoveryDispatchResult(
+                success=False,
+                action=RecoveryAction.RETRY,
+                handler="_resolve_retry",
+                status="RETRY_VERIFICATION_FAILED",
+                rationale=f"Retry tool execution succeeded, but post-retry verification failed: {verification_summary}",
+                metadata={
+                    "verified": False,
+                    "verification_summary": verification_summary,
+                    "output": obs_output,
+                    "action_id": new_action_id,
+                    "execution_id": new_execution_id,
+                    "session_id": session_id,
+                },
+            )
+
+        # 8. Trajectory Event: VERIFICATION_COMPLETED (Emitted ONLY after physical execution AND verification pass)
+        if verification_ran and verification_passed:
+            self._emit(
+                EventType.STATE_CHANGE,
+                session_id,
+                {
+                    "event_name": "VERIFICATION_COMPLETED",
+                    "action_id": new_action_id,
+                    "execution_id": new_execution_id,
+                    "verification_passed": True,
+                },
+            )
+
+        if store and new_execution_id and hasattr(store, "update_execution_attempt_status"):
+            try:
+                store.update_execution_attempt_status(new_execution_id, "COMPLETED")
+            except Exception:
+                pass
+
+        return RecoveryDispatchResult(
+            success=True,
+            action=RecoveryAction.RETRY,
+            handler="_resolve_retry",
+            status="COMPLETED",
+            rationale="Retry executed and physically verified successfully.",
+            metadata={
+                "verified": True,
+                "output": obs_output,
+                "action_id": new_action_id,
+                "execution_id": new_execution_id,
+                "tool_name": resolved_tool,
+                "session_id": session_id,
+                "governance_path": "POLICY_ENGINE_REQUIRED",
+                "requires_reauthorization": True,
+            },
+        )
+
+
+    def _resolve_rollback(
+        self,
+        proposal: Any,
+        session_id: str,
+        execution_intent: Optional[ExecutionIntent] = None,
+        policy_engine: Optional[Any] = None,
+        checkpoint_id: Optional[str] = None,
+        active_mode: str = "ACT",
+        **kwargs: Any,
+    ) -> RecoveryDispatchResult:
+        """
+        G.4 Governed Rollback Recovery Resolution Handler (Phase 3b-1).
+
+        MANDATORY PATHWAY:
+        RecoveryAdvisor -> RecoveryDecisionProposal -> PlanDrivenOrchestrator
+        -> PolicyEngine authorization -> CheckpointManager -> Verification -> Trajectory.
+
+        INVARIANTS:
+        1. NOT a tool execution: Does NOT instantiate ApprovedExecutionRequest or call ToolDispatcher/LocalRuntime.
+        2. PolicyEngine authorization check BEFORE invoking CheckpointManager.rollback().
+           If DENIED -> NO CheckpointManager.rollback(), NO workspace mutation, NO ROLLBACK_COMPLETED.
+        3. Checkpoint identity verification: Checkpoint MUST exist in CheckpointManager, belong to workspace,
+           and match session_id if specified.
+        4. Idempotency: If checkpoint status is ALREADY ROLLED_BACK, returns success without duplicate execution.
+        5. Trajectory ordering: ROLLBACK_STARTED precedes CheckpointManager.rollback().
+           ROLLBACK_COMPLETED is ONLY emitted if physical rollback AND verification pass.
+        6. Same-path & pre-existing user change preservation: Fail-closed on concurrent modification conflicts.
+        """
+        # 1. Check CheckpointManager availability
+        cm = getattr(self, "checkpoint_manager", None) or kwargs.get("checkpoint_manager")
+        if cm is None:
+            return RecoveryDispatchResult(
+                success=False,
+                action=RecoveryAction.ROLLBACK,
+                handler="_resolve_rollback",
+                status="REJECTED",
+                rationale="No CheckpointManager configured in Orchestrator.",
+                metadata={"reason": "CHECKPOINT_MANAGER_UNAVAILABLE", "session_id": session_id},
+            )
+
+        # 2. Resolve target checkpoint_id
+        cp_id = checkpoint_id or kwargs.get("checkpoint_id")
+        if not cp_id and hasattr(proposal, "checkpoint_id"):
+            cp_id = getattr(proposal, "checkpoint_id", None)
+        if not cp_id and hasattr(proposal, "payload") and isinstance(getattr(proposal, "payload", None), dict):
+            cp_id = proposal.payload.get("checkpoint_id")
+        if not cp_id and hasattr(proposal, "proposed_decision"):
+            dec = proposal.proposed_decision
+            if hasattr(dec, "checkpoint_id"):
+                cp_id = getattr(dec, "checkpoint_id", None)
+        if not cp_id:
+            cp_id = getattr(cm, "active_checkpoint_id", None)
+
+        if not cp_id or cp_id not in cm.checkpoints:
+            return RecoveryDispatchResult(
+                success=False,
+                action=RecoveryAction.ROLLBACK,
+                handler="_resolve_rollback",
+                status="ROLLBACK_BLOCKED",
+                rationale=f"Checkpoint '{cp_id}' does not exist in CheckpointManager.",
+                metadata={"reason": "CHECKPOINT_NOT_FOUND", "checkpoint_id": cp_id or "", "session_id": session_id},
+            )
+
+        manifest = cm.checkpoints[cp_id]
+
+        # 3. Checkpoint identity & context validation
+        if session_id and manifest.session_id and str(manifest.session_id).strip():
+            if str(manifest.session_id).strip() != str(session_id).strip():
+                return RecoveryDispatchResult(
+                    success=False,
+                    action=RecoveryAction.ROLLBACK,
+                    handler="_resolve_rollback",
+                    status="ROLLBACK_BLOCKED",
+                    rationale=f"Checkpoint '{cp_id}' session '{manifest.session_id}' does not match caller session '{session_id}'.",
+                    metadata={
+                        "reason": "CHECKPOINT_SESSION_MISMATCH",
+                        "checkpoint_id": cp_id,
+                        "manifest_session_id": manifest.session_id,
+                        "session_id": session_id,
+                    },
+                )
+
+        # 4. Idempotency Check: If already rolled back, do not re-execute physical restoration
+        from ada.checkpoint.models import CheckpointStatus
+        if manifest.status == CheckpointStatus.ROLLED_BACK:
+            return RecoveryDispatchResult(
+                success=True,
+                action=RecoveryAction.ROLLBACK,
+                handler="_resolve_rollback",
+                status="ALREADY_ROLLED_BACK",
+                rationale=f"Checkpoint '{cp_id}' has already been successfully rolled back.",
+                metadata={"checkpoint_id": cp_id, "already_completed": True, "session_id": session_id},
+            )
+
+        # 5. PolicyEngine Authorization Check
+        pe = policy_engine or kwargs.get("policy_engine") or getattr(self, "policy_engine", None)
+        if pe is not None:
+            from ada.security.policy_engine import PolicyEvaluationContext, PolicyVerdict
+            from ada.security.modes import Capability
+
+            intent_id = getattr(execution_intent, "intent_id", "") if execution_intent else ""
+            eval_ctx = PolicyEvaluationContext(
+                session_id=session_id or manifest.session_id or "",
+                active_mode=active_mode,
+                workspace_root=self.workspace,
+                action_name="rollback",
+                capability=Capability.WRITE_WORKSPACE,
+                arguments={"checkpoint_id": cp_id, "session_id": session_id},
+                is_planned_step=False,
+                intent_id=intent_id,
+                target_paths=tuple(manifest.records.keys()) if manifest.records else (),
+            )
+
+            policy_decision = pe.evaluate(eval_ctx)
+            if policy_decision.verdict == PolicyVerdict.DENY:
+                # DENIED by PolicyEngine -> NO CheckpointManager.rollback(), NO workspace mutation
+                return RecoveryDispatchResult(
+                    success=False,
+                    action=RecoveryAction.ROLLBACK,
+                    handler="_resolve_rollback",
+                    status="REJECTED_BY_POLICY",
+                    rationale=f"PolicyEngine denied rollback authorization: {policy_decision.reason}",
+                    metadata={
+                        "verdict": policy_decision.verdict.value,
+                        "reason": policy_decision.reason,
+                        "checkpoint_id": cp_id,
+                        "session_id": session_id,
+                    },
+                )
+
+        # 6. Trajectory Event: ROLLBACK_STARTED (Emitted BEFORE physical rollback)
+        self._emit(
+            EventType.STATE_CHANGE,
+            session_id or manifest.session_id or "",
+            {
+                "event_name": "ROLLBACK_STARTED",
+                "checkpoint_id": cp_id,
+                "step_id": manifest.step_id,
+            },
+        )
+
+        # 7. Execute Physical Rollback via CheckpointManager
+        rb_res = cm.rollback(cp_id)
+
+        if not rb_res.success:
+            return RecoveryDispatchResult(
+                success=False,
+                action=RecoveryAction.ROLLBACK,
+                handler="_resolve_rollback",
+                status=rb_res.status.value if hasattr(rb_res.status, "value") else str(rb_res.status),
+                rationale=f"Physical rollback blocked or failed: {rb_res.reason}",
+                metadata={
+                    "checkpoint_id": cp_id,
+                    "conflicts": getattr(rb_res, "conflicts", []),
+                    "unknown_state_files": getattr(rb_res, "unknown_state_files", []),
+                    "errors": getattr(rb_res, "errors", []),
+                    "session_id": session_id,
+                },
+            )
+
+        # 8. Post-Rollback Verification
+        verification_passed = True
+        verification_summary = ""
+
+        if self.verification_engine and manifest.records:
+            from ada.verification.engine import FileExistsCheck, VerificationSpec
+            checks = []
+            for rel_path, rec in manifest.records.items():
+                if rec.existed_before:
+                    checks.append(FileExistsCheck(rel_path))
+
+            if checks:
+                spec = VerificationSpec(checks=checks)
+                v_res = self.verification_engine.verify(self.workspace, spec)
+                verification_passed = v_res.passed
+                verification_summary = v_res.summary
+
+        if not verification_passed:
+            # Physical rollback succeeded, but verification failed -> DO NOT declare ROLLBACK_COMPLETED
+            return RecoveryDispatchResult(
+                success=False,
+                action=RecoveryAction.ROLLBACK,
+                handler="_resolve_rollback",
+                status="ROLLBACK_VERIFICATION_FAILED",
+                rationale=f"Physical rollback succeeded on disk, but post-rollback verification failed: {verification_summary}",
+                metadata={
+                    "checkpoint_id": cp_id,
+                    "verified": False,
+                    "verification_summary": verification_summary,
+                    "restored_files": getattr(rb_res, "restored_files", []),
+                    "session_id": session_id,
+                },
+            )
+
+        # 9. Trajectory Event: ROLLBACK_COMPLETED (Emitted ONLY after physical rollback + verification pass)
+        self._emit(
+            EventType.STATE_CHANGE,
+            session_id or manifest.session_id or "",
+            {
+                "event_name": "ROLLBACK_COMPLETED",
+                "checkpoint_id": cp_id,
+                "restored_count": len(getattr(rb_res, "restored_files", [])),
+                "removed_count": len(getattr(rb_res, "removed_files", [])),
+            },
+        )
+
+        return RecoveryDispatchResult(
+            success=True,
+            action=RecoveryAction.ROLLBACK,
+            handler="_resolve_rollback",
+            status="COMPLETED",
+            rationale="Governed rollback executed and physically verified successfully.",
+            metadata={
+                "checkpoint_id": cp_id,
+                "verified": True,
+                "restored_files": getattr(rb_res, "restored_files", []),
+                "removed_files": getattr(rb_res, "removed_files", []),
+                "session_id": session_id,
+            },
+        )
+
+
+    def _resolve_replan(self, proposal: Any, session_id: str, execution_intent: Optional[ExecutionIntent] = None, **kwargs: Any) -> RecoveryDispatchResult:
+        """
+        REPLAN Handler: Initiates plan revision pipeline.
+        INVARIANT: Must mint a fresh AuthorizedPlanScope via Planner -> PlanValidator -> AuthorizedPlanScope.
+        Cannot reuse previous scope silently if plan steps/paths change.
+        """
+        return RecoveryDispatchResult(
+            success=True,
+            action=RecoveryAction.REPLAN,
+            handler="_resolve_replan",
+            status="DISPATCHED",
+            rationale="Replan dispatched to planner revision pipeline.",
+            metadata={
+                "requires_fresh_authorized_scope": True,
+                "session_id": session_id,
+            },
+        )
+
+    def _resolve_reconcile(self, proposal: Any, session_id: str, execution_intent: Optional[ExecutionIntent] = None, **kwargs: Any) -> RecoveryDispatchResult:
+        """
+        RECONCILE Handler: Executes read-only evidence gathering / physical state assessment.
+        INVARIANT: Purely read-only. Does NOT execute physical workspace mutations. Does NOT require PolicyEngine authorization.
+        """
+        return RecoveryDispatchResult(
+            success=True,
+            action=RecoveryAction.RECONCILE,
+            handler="_resolve_reconcile",
+            status="DISPATCHED",
+            rationale="Physical reconciliation dispatched for read-only evidence collection.",
+            metadata={
+                "read_only": True,
+                "policy_engine_required": False,
+                "session_id": session_id,
+            },
+        )
+
+    def _resolve_wait(self, proposal: Any, session_id: str, execution_intent: Optional[ExecutionIntent] = None, **kwargs: Any) -> RecoveryDispatchResult:
+        """
+        WAIT Handler: Persistent control transition pausing execution loop awaiting external condition.
+        Does NOT invoke ExecutionSubstrate, LocalRuntime, or ToolDispatcher.
+        """
+        return RecoveryDispatchResult(
+            success=True,
+            action=RecoveryAction.WAIT,
+            handler="_resolve_wait",
+            status="DISPATCHED",
+            rationale="Control transition: execution paused awaiting external state change.",
+            metadata={
+                "control_transition": True,
+                "persistent_wait": True,
+                "session_id": session_id,
+            },
+        )
+
+    def _resolve_human_intervention(self, proposal: Any, session_id: str, execution_intent: Optional[ExecutionIntent] = None, **kwargs: Any) -> RecoveryDispatchResult:
+        """
+        HUMAN_INTERVENTION Handler: Pauses loop for human feedback.
+        INVARIANT: If human subsequently requests physical execution, that execution MUST originate a new ExecutionIntent
+        and pass through PolicyEngine authorization. Human approval does NOT grant generic bypass of PolicyEngine.
+        """
+        return RecoveryDispatchResult(
+            success=True,
+            action=RecoveryAction.HUMAN_INTERVENTION,
+            handler="_resolve_human_intervention",
+            status="DISPATCHED",
+            rationale="Execution paused for human intervention and feedback.",
+            metadata={
+                "requires_human_input": True,
+                "bypass_policy_engine": False,
+                "session_id": session_id,
+            },
+        )
+

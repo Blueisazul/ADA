@@ -51,6 +51,7 @@ class ToolDispatcher:
         active_mode: str = "CODE",
         active_session_id: str = "",
         runtime: Optional[Any] = None,
+        session_store: Optional[Any] = None,
     ) -> None:
         self.registry = registry
         self.policy = policy
@@ -61,6 +62,7 @@ class ToolDispatcher:
         self.active_mode = active_mode
         self.active_session_id = active_session_id
         self.runtime = runtime
+        self.session_store = session_store
 
     def definitions(self) -> List[Dict[str, Any]]:
         return self.registry.definitions()
@@ -78,9 +80,14 @@ class ToolDispatcher:
         intent_id: str = "",
         plan_id: str = "",
         plan_revision: int = 0,
+        session_id: str = "",
+        session_store: Optional[Any] = None,
+        step_id: str = "",
+        step_attempt: int = 1,
     ) -> Any:
         import uuid
         act_id = action_id or f"act_{uuid.uuid4().hex[:12]}"
+        exec_id = f"exec_{uuid.uuid4().hex[:12]}"
 
         # 1. Pre-filter fail-closed for blocked tools in MVP
         if name in self.BLOCKED_TOOLS:
@@ -94,6 +101,7 @@ class ToolDispatcher:
                     output="",
                     error=f"Tool '{name}' is explicitly blocked in Phase 6 MVP",
                     error_type="PermissionError",
+                    metadata={"execution_id": exec_id},
                 )
             raise PermissionError(f"Tool '{name}' is explicitly blocked in Phase 6 MVP")
 
@@ -291,6 +299,77 @@ class ToolDispatcher:
                 arguments=arguments,
             )
 
+            # 7.1 Validate Governed / Planned Execution Prerequisite Contracts Fail-Closed
+            is_governed = is_planned_step or bool(plan_id) or (authorized_scope is not None)
+            target_session_id = session_id or self.active_session_id
+            store = session_store or self.session_store
+
+            if is_governed:
+                clean_step_id = str(step_id or "").strip()
+                if not clean_step_id or clean_step_id == "unspecified_step":
+                    self.audit.record(name, arguments if isinstance(arguments, dict) else {}, "denied: missing step_id for governed execution", False)
+                    err_msg = "Governed/planned execution requires a valid non-empty step_id"
+                    if return_observation:
+                        return RuntimeObservation(
+                            action_id=act_id,
+                            tool_name=name,
+                            success=False,
+                            output="",
+                            error=err_msg,
+                            error_type="ValidationError",
+                            metadata={"execution_id": exec_id},
+                        )
+                    raise ValueError(err_msg)
+
+                if not store or not target_session_id:
+                    self.audit.record(name, arguments if isinstance(arguments, dict) else {}, "denied: missing session persistence context for governed execution", False)
+                    err_msg = "Governed/planned execution requires active session_store and session_id"
+                    if return_observation:
+                        return RuntimeObservation(
+                            action_id=act_id,
+                            tool_name=name,
+                            success=False,
+                            output="",
+                            error=err_msg,
+                            error_type="PersistenceError",
+                            metadata={"execution_id": exec_id},
+                        )
+                    raise RuntimeError(err_msg)
+
+            # 7.2 Persist ExecutionAttempt Fail-Closed before LocalRuntime execution
+            if store and target_session_id:
+                from ada.core.models import ExecutionAttempt
+                effective_step_id = str(step_id or "unspecified_step")
+                effective_step_attempt = int(step_attempt or 1)
+                attempt = ExecutionAttempt(
+                    execution_id=exec_id,
+                    session_id=target_session_id,
+                    intent_id=intent_id,
+                    plan_id=plan_id,
+                    plan_revision=plan_revision,
+                    step_id=effective_step_id,
+                    step_attempt=effective_step_attempt,
+                    action_id=act_id,
+                    approved_request_id=action.action_id,
+                    status="AUTHORIZED",
+                )
+                try:
+                    store.save_execution_attempt(attempt)
+                except Exception as store_err:
+                    self.audit.record(name, arguments if isinstance(arguments, dict) else {}, f"denied: persistence failure {store_err}", False)
+                    err_msg = f"ExecutionAttempt persistence failed in session_store: {store_err}"
+                    if return_observation:
+                        return RuntimeObservation(
+                            action_id=act_id,
+                            tool_name=name,
+                            success=False,
+                            output="",
+                            error=err_msg,
+                            error_type="PersistenceError",
+                            metadata={"execution_id": exec_id},
+                        )
+                    raise RuntimeError(err_msg)
+
             exec_runtime = runtime or self.runtime or LocalRuntime()
             if hasattr(exec_runtime, "execute_approved"):
                 obs = exec_runtime.execute_approved(req, cancellation_signal=cancellation_signal)
@@ -310,6 +389,9 @@ class ToolDispatcher:
                 )
             else:
                 raise RuntimeError(f"Tool {name} has no executable handler")
+
+            if obs and hasattr(obs, "metadata") and isinstance(obs.metadata, dict):
+                obs.metadata["execution_id"] = exec_id
 
             if return_observation:
                 # Post-mutation record & Audit

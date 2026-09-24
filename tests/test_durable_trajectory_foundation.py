@@ -659,3 +659,60 @@ def test_crash_lost_response_simulation(store: SQLiteSessionStore):
     trajectory = store.get_trajectory(sess_id)
     assert len(trajectory) == 1
     assert trajectory[0].event_id == persisted_1.event_id
+
+
+# ============================================================================
+# 5. G.4 Trajectory Events Verification (Phase 1)
+# ============================================================================
+
+
+def test_g4_trajectory_events_serialization_and_persistence(store: SQLiteSessionStore):
+    """
+    Phase 1 Test: Verifies that all 6 G.4 trajectory event types exist,
+    can be serialized, deserialized, and persisted to SQLite without schema changes.
+    """
+    g4_events = [
+        TrajectoryEventType.ROLLBACK_STARTED,
+        TrajectoryEventType.ROLLBACK_COMPLETED,
+        TrajectoryEventType.REPLAN_STARTED,
+        TrajectoryEventType.REPLAN_COMPLETED,
+        TrajectoryEventType.RECONCILIATION_REQUIRED,
+        TrajectoryEventType.RECONCILIATION_COMPLETED,
+    ]
+
+    sess_id = f"sess_g4_events_{uuid.uuid4().hex[:8]}"
+    root_id = f"evt_root_{uuid.uuid4().hex[:8]}"
+    prev_id = root_id
+
+    for idx, etype in enumerate(g4_events):
+        evt_id = f"evt_g4_{idx}_{uuid.uuid4().hex[:4]}"
+        evt = TrajectoryEvent(
+            event_id=evt_id,
+            session_id=sess_id,
+            action_id=f"act_g4_{idx}",
+            execution_id=f"exec_g4_{idx}",
+            sequence_number=0,
+            causal_parent_id=prev_id,
+            causal_root_id=root_id,
+            event_type=etype,
+            idempotency_key=f"idemp_g4_{idx}",
+            payload={"g4_phase": 1, "event_name": etype.value},
+        )
+        
+        # Test to_dict / from_dict
+        d = evt.to_dict()
+        assert d["event_type"] == etype.value
+        reconstructed = TrajectoryEvent.from_dict(d)
+        assert reconstructed.event_type == etype
+
+        # Test SQLite persistence
+        persisted = store.append_trajectory_event(evt)
+        assert persisted.sequence_number == idx + 1
+        assert persisted.event_type == etype
+        prev_id = evt_id
+
+    # Retrieve trajectory from SQLite
+    trajectory = store.get_trajectory(sess_id)
+    assert len(trajectory) == 6
+    assert [e.event_type for e in trajectory] == g4_events
+

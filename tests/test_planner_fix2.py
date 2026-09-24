@@ -4,7 +4,9 @@ import unittest
 from unittest.mock import MagicMock
 
 from ada.core.llm_client import LLMClient
+from ada.domain.goal import Goal
 from ada.planning.planner import QwenPlanner
+
 
 
 class TestQwenPlannerFix2(unittest.TestCase):
@@ -28,7 +30,7 @@ class TestQwenPlannerFix2(unittest.TestCase):
         planner = QwenPlanner(llm_client=mock_llm, workspace=self.workspace, context_builder=mock_cb)
 
         extra_ctx = "User: Hello from turn 1"
-        planner.plan("Fix bug in calculator.py", extra_context=extra_ctx)
+        planner.plan(Goal.construct("Fix bug in calculator.py"), extra_context=extra_ctx)
 
         # 1. context_builder is invoked when extra_context exists
         mock_cb.build_context_summary.assert_called_once_with("Fix bug in calculator.py")
@@ -52,7 +54,7 @@ class TestQwenPlannerFix2(unittest.TestCase):
         planner.context_builder = None
 
         extra_ctx = "User: Conversation history only"
-        planner.plan("Fix bug", extra_context=extra_ctx)
+        planner.plan(Goal.construct("Fix bug"), extra_context=extra_ctx)
 
         prompt_sent = mock_llm.generate.call_args[0][0]
         self.assertIn("User: Conversation history only", prompt_sent)
@@ -67,9 +69,10 @@ class TestQwenPlannerFix2(unittest.TestCase):
 
         planner = QwenPlanner(llm_client=mock_llm, workspace=self.workspace, context_builder=mock_cb)
 
-        planner.plan("Fix bug", extra_context="")
+        planner.plan(Goal.construct("Fix bug"), extra_context="")
 
         mock_cb.build_context_summary.assert_called_once_with("Fix bug")
+
         prompt_sent = mock_llm.generate.call_args[0][0]
         self.assertIn("[ONLY_WORKSPACE_SUMMARY]", prompt_sent)
 

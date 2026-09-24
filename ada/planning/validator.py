@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from ada.domain.intent import ExecutionIntent
 from ada.domain.plan import AuthorizedPlanScope
-from ada.planning.models import PlanValidationError, StructuredPlan, PlanStep
+from ada.planning.models import PlanValidationError, GoalDriftError, StructuredPlan, PlanStep
 from ada.security.policy import PathPolicy, WorkspaceViolationError, PathTraversalError
 from ada.tools.registry import ToolRegistry
 
@@ -50,15 +50,29 @@ class PlanValidator:
         self.path_policy = path_policy or (PathPolicy(self.workspace) if self.workspace else None)
         self.max_steps = max_steps
 
-    def validate(self, plan: StructuredPlan) -> None:
+    def validate(
+        self,
+        plan: StructuredPlan,
+        previous_plan: Optional[StructuredPlan] = None,
+    ) -> None:
         """
-        Validates the given StructuredPlan. Raises PlanValidationError if invalid.
+        Validates the given StructuredPlan. Raises PlanValidationError or GoalDriftError if invalid.
         """
         if not plan or not isinstance(plan, StructuredPlan):
             raise PlanValidationError("Plan must be a valid StructuredPlan instance.")
 
+        if previous_plan is not None:
+            prev_hash = getattr(previous_plan, "goal_hash", None)
+            new_hash = getattr(plan, "goal_hash", None)
+            if prev_hash and new_hash and prev_hash != new_hash:
+                raise GoalDriftError(
+                    f"Goal Drift detected during replan! Previous goal_hash='{prev_hash}', "
+                    f"New goal_hash='{new_hash}'. Replan rejected."
+                )
+
         if not plan.goal or not plan.goal.strip():
             raise PlanValidationError("Plan goal must be a non-empty string.")
+
 
         if not plan.steps or len(plan.steps) == 0:
             raise PlanValidationError("Plan must contain at least one step.")

@@ -8,7 +8,9 @@ import re
 from typing import Any, Dict, List, Optional
 
 from ada.core.context import ContextBuilder
+from ada.domain.goal import Goal
 from ada.planning.adapter import ProviderLLMClientAdapter
+
 from ada.planning.models import (
     PlanRevision,
     PlanState,
@@ -152,17 +154,18 @@ class StructuredPlanner:
 
     def plan(
         self,
-        objective: str,
+        goal: Goal,
         extra_context: str = "",
         execution_intent: Optional[ExecutionIntent] = None,
     ) -> StructuredPlan:
         """
-        Generates an initial StructuredPlan for the given objective under execution_intent constraints.
+        Generates an initial StructuredPlan for the given Goal under execution_intent constraints.
+        Consumes an immutable Goal domain object (does NOT construct one internally).
         """
-        if not objective or not objective.strip():
-            raise PlanValidationError("Objective must be a non-empty string.")
+        if not isinstance(goal, Goal):
+            raise TypeError("StructuredPlanner.plan requires a Goal domain instance")
 
-        clean_obj = objective.strip()
+        clean_obj = goal.statement.strip()
         extra_ctx_str = extra_context.strip() if extra_context else ""
 
         builder_ctx_str = ""
@@ -233,13 +236,14 @@ class StructuredPlanner:
                 if not step.allowed_tools:
                     step.allowed_tools = ["read_files", "search"]
 
-        goal = plan_dict.get("goal") or clean_obj
         plan_meta = dict(plan_dict.get("metadata", {}))
+        plan_meta["goal_domain"] = goal.to_dict()
+        plan_meta["goal_hash"] = goal.goal_hash
         if execution_intent:
             plan_meta["execution_intent"] = execution_intent.to_dict()
 
         structured_plan = StructuredPlan.create(
-            goal=goal,
+            goal=clean_obj,
             steps=steps,
             intent_id=execution_intent.intent_id if execution_intent else "",
             metadata=plan_meta,
@@ -253,10 +257,18 @@ class StructuredPlanner:
         failed_step: PlanStep,
         evidence: str,
         reason: str,
+        goal: Optional[Goal] = None,
+        **kwargs: Any,
     ) -> StructuredPlan:
+
         """
         Proposes a revised StructuredPlan when previous plan is invalidated by evidence.
+        Preserves original Goal domain definition and goal_hash from previous_plan or goal argument.
         """
+        target_goal = goal or previous_plan.goal_domain
+        if target_goal is None:
+            raise PlanValidationError("Cannot replan without a Goal domain object")
+
         completed_steps = [s.id for s in previous_plan.steps if s.status == PlanStepState.COMPLETED]
         prev_summary = {
             "plan_id": previous_plan.plan_id,
@@ -269,7 +281,7 @@ class StructuredPlanner:
 
         replan_prompt = (
             f"{SYSTEM_PLANNING_PROMPT}\n\n"
-            f"REPLANNING REQUIRED FOR OBJECTIVE: {previous_plan.goal}\n"
+            f"REPLANNING REQUIRED FOR OBJECTIVE: {target_goal.statement}\n"
             f"REVISION REASON: {reason}\n"
             f"COMPLETED STEPS: {completed_steps}\n"
             f"FAILED STEP: {failed_step.id} ({failed_step.objective})\n\n"
@@ -278,7 +290,7 @@ class StructuredPlanner:
         )
 
         response_text = self._generate_response(replan_prompt)
-        plan_dict = self._parse_json_response(response_text, fallback_goal=previous_plan.goal)
+        plan_dict = self._parse_json_response(response_text, fallback_goal=target_goal.statement)
 
         new_steps: List[PlanStep] = []
         for sd in plan_dict.get("steps", []):
@@ -288,7 +300,7 @@ class StructuredPlanner:
             new_steps = [
                 PlanStep(
                     id="step_replan_1",
-                    objective=f"Corrected step for objective: {previous_plan.goal}",
+                    objective=f"Corrected step for objective: {target_goal.statement}",
                     dependencies=[],
                     allowed_tools=["list_files", "read_files", "search", "run_tests"],
                     affected_paths=failed_step.affected_paths,
@@ -308,6 +320,8 @@ class StructuredPlanner:
         now = datetime.now(timezone.utc).isoformat()
 
         meta = dict(previous_plan.metadata)
+        meta["goal_domain"] = target_goal.to_dict()
+        meta["goal_hash"] = target_goal.goal_hash
         if "approval_request_id" in meta:
             meta["superseded_approval_request_id"] = meta.pop("approval_request_id")
 
@@ -315,7 +329,7 @@ class StructuredPlanner:
 
         return StructuredPlan(
             plan_id=previous_plan.plan_id,
-            goal=previous_plan.goal,
+            goal=target_goal.statement,
             intent_id=resolved_intent_id,
             steps=new_steps,
             state=PlanState.DRAFT,
@@ -326,6 +340,7 @@ class StructuredPlanner:
             metadata=meta,
             execution_intent=previous_plan.execution_intent,
         )
+
 
     def _parse_json_response(self, text: str, fallback_goal: str) -> Dict[str, Any]:
         """Extracts and parses JSON object from model response."""

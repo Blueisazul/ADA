@@ -12,7 +12,9 @@ from unittest.mock import MagicMock
 from ada.context.engine import ContextEngine
 from ada.context.models import ContextQuery, CompactContext
 from ada.core.context import ContextBuilder
+from ada.domain.goal import Goal
 from ada.planning.planner import StructuredPlanner
+
 from ada.planning.models import StructuredPlan
 from ada.planning.policy import extract_execution_intent, ExecutionIntent
 from ada.orchestrator import PlanDrivenOrchestrator, OrchestratorResult
@@ -69,7 +71,8 @@ class TestContextEngineWiring(unittest.TestCase):
         builder = ContextBuilder(self.workspace)
         planner = StructuredPlanner(model_or_llm_client=mock_model, workspace=self.workspace, context_builder=builder)
 
-        plan = planner.plan("Fix divide by zero in calculator.py")
+        plan = planner.plan(Goal.construct("Fix divide by zero in calculator.py"))
+
         self.assertIsInstance(plan, StructuredPlan)
         self.assertEqual(len(plan.steps), 1)
 

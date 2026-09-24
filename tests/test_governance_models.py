@@ -10,7 +10,9 @@ Covers:
 """
 
 import unittest
+from ada.domain.goal import Goal
 from ada.domain.task import Task, TaskPriority, TaskStatus
+
 from ada.domain.task_tree import TaskTree
 from ada.domain.session import SessionState
 from ada.planning.models import PlanState, PlanStepState, PlanStep, StructuredPlan
@@ -423,7 +425,8 @@ class TestGovernanceModelsAndStates(unittest.TestCase):
         planner = QwenPlanner(llm_client=mock_client, workspace=Path("."))
         readonly_intent = ExecutionIntent.analysis_only(target_paths=("calculator.py",))
 
-        plan = planner.plan("Analiza calculator.py", execution_intent=readonly_intent)
+        plan = planner.plan(Goal.construct("Analiza calculator.py"), execution_intent=readonly_intent)
+
 
         # Mutating tool 'apply_patch' MUST be defensively stripped by planner
         step1 = plan.get_step("step_1")
@@ -568,7 +571,7 @@ class TestGovernanceModelsAndStates(unittest.TestCase):
 
         planner = QwenPlanner(llm_client=mock_client, workspace=Path("."))
         readonly_intent = ExecutionIntent.analysis_only(target_paths=("calculator.py",))
-        plan = planner.plan("Analiza calculator.py", execution_intent=readonly_intent)
+        plan = planner.plan(Goal.construct("Analiza calculator.py"), execution_intent=readonly_intent)
 
         step1 = plan.get_step("step_1")
         self.assertIsNotNone(step1)
@@ -627,7 +630,8 @@ class TestGovernanceModelsAndStates(unittest.TestCase):
         caller_intent = ExecutionIntent.analysis_only(target_paths=("calculator.py",))
 
         # Planner must overwrite adversarial metadata with caller's real intent
-        plan = planner.plan("Analiza calculator.py", execution_intent=caller_intent)
+        plan = planner.plan(Goal.construct("Analiza calculator.py"), execution_intent=caller_intent)
+
         self.assertEqual(plan.execution_intent.mode, IntentMode.ANALYSIS_ONLY)
         self.assertEqual(plan.execution_intent.mutation_allowed, False)
         self.assertEqual(plan.metadata["execution_intent"]["mutation_allowed"], False)

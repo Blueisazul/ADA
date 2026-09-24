@@ -22,9 +22,15 @@ class PlanValidationError(ValueError):
     pass
 
 
+class GoalDriftError(PlanValidationError):
+    """Raised when a replan modifies the immutable Goal definition or goal_hash."""
+    pass
+
+
 class PlanExecutionError(RuntimeError):
     """Raised when a critical error occurs during plan execution."""
     pass
+
 
 
 __all__ = [
@@ -37,5 +43,6 @@ __all__ = [
     "AuthorizedPlanScope",
     "PlanAuthorizedScope",
     "PlanValidationError",
+    "GoalDriftError",
     "PlanExecutionError",
 ]

@@ -11,6 +11,7 @@ from enum import Enum
 from typing import Any, Dict, FrozenSet, List, Optional
 import uuid
 
+from ada.domain.goal import Goal
 from ada.domain.intent import ExecutionIntent
 
 
@@ -193,6 +194,27 @@ class StructuredPlan:
                 if p_str and p_str not in paths:
                     paths.append(p_str)
         return sorted(paths)
+
+    @property
+    def goal_domain(self) -> Optional[Goal]:
+        """
+        Reconstructs the canonical Goal domain object from metadata if present.
+        """
+        if "goal_domain" in self.metadata and isinstance(self.metadata["goal_domain"], dict):
+            return Goal.from_dict(self.metadata["goal_domain"])
+        return None
+
+    @property
+    def goal_hash(self) -> Optional[str]:
+        """
+        Returns the goal_hash of the associated Goal domain object or metadata.
+        """
+        if self.goal_domain is not None:
+            return self.goal_domain.goal_hash
+        if "goal_hash" in self.metadata and isinstance(self.metadata["goal_hash"], str):
+            return self.metadata["goal_hash"]
+        return None
+
 
     def to_task_tree(self, project_id: str = "default_project") -> Any:
         """Adapter method converting StructuredPlan DTO into a canonical domain TaskTree."""

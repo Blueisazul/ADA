@@ -1327,9 +1327,11 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
         prompt = "En calculator.py agrega subtract y espera mi aprobación."
         intent = extract_execution_intent(prompt)
 
+        from ada.domain.goal import Goal
+        g = Goal.construct("Add subtract")
         step_1 = PlanStep(id="step_1", objective="Add subtract", allowed_tools=["write_file"], affected_paths=["calculator.py"], verification_criteria=["V1"])
-        plan_initial = StructuredPlan.create(goal="Add subtract", steps=[step_1])
-        plan_initial.metadata["approval_request_id"] = "old_req_123"
+        plan_initial = StructuredPlan.create(goal="Add subtract", steps=[step_1], metadata={"goal_domain": g.to_dict(), "goal_hash": g.goal_hash, "approval_request_id": "old_req_123"})
+
 
         real_planner = QwenPlanner(MagicMock(), self.workspace)
         real_planner._parse_json_response = MagicMock(return_value={

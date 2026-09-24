@@ -233,3 +233,144 @@ def test_invariants_status_and_type_distinctness():
 
     assert crit_derived.criteria_type != crit_explicit.criteria_type
     assert not (crit_derived.criteria_type == AcceptanceCriteriaType.EXPLICIT)
+
+
+# =====================================================================
+# J.3-B STEP 1: CANONICAL GOAL DOMAIN CORE TESTS
+# =====================================================================
+
+from ada.domain.plan import StructuredPlan, PlanStep
+
+
+def test_j3b_step1_goal_construct_valid():
+    goal = Goal.construct(
+        user_request="Refactor authentication system",
+        statement="Refactor auth system",
+        explicit_criteria=["CLI auth command returns 0", "Fail closed on missing token"],
+    )
+    assert isinstance(goal, Goal)
+    assert goal.goal_id.startswith("goal_")
+    assert goal.status == GoalStatus.PENDING
+    assert len(goal.criteria) == 2
+    assert goal.criteria[0].criteria_type == AcceptanceCriteriaType.EXPLICIT
+    assert goal.criteria[0].description == "CLI auth command returns 0"
+    assert goal.criteria[1].description == "Fail closed on missing token"
+
+
+def test_j3b_step1_goal_construct_preserves_user_request():
+    raw_req = "   Update documentation for   the REST API   "
+    goal = Goal.construct(user_request=raw_req)
+    assert goal.user_request == "Update documentation for   the REST API"
+    assert goal.statement == "Update documentation for   the REST API"
+
+
+def test_j3b_step1_goal_construct_empty_criteria():
+    goal1 = Goal.construct(user_request="Refactor logger")
+    assert goal1.criteria == ()
+
+    goal2 = Goal.construct(user_request="Refactor logger", explicit_criteria=[])
+    assert goal2.criteria == ()
+
+
+def test_j3b_step1_goal_hash_structural_equivalence():
+    crit1 = AcceptanceCriterion(
+        criterion_id="crit_001",
+        description="Verify syntax",
+        criteria_type=AcceptanceCriteriaType.TECHNICAL,
+    )
+    goal1 = Goal(
+        goal_id="goal_111",
+        statement="Refactor module",
+        user_request="Refactor module request",
+        criteria=(crit1,),
+    )
+    goal2 = Goal(
+        goal_id="goal_222",  # Different goal_id container
+        statement="Refactor module",
+        user_request="Refactor module request",
+        criteria=(crit1,),
+    )
+    assert goal1.goal_hash == goal2.goal_hash
+    assert goal1.goal_hash.startswith("ghash_")
+
+
+def test_j3b_step1_goal_hash_changes_on_structural_modification():
+    goal1 = Goal.construct(user_request="Fix bug in calculator")
+    goal2 = Goal.construct(user_request="Fix bug in calculator!")
+    assert goal1.goal_hash != goal2.goal_hash
+
+    goal3 = Goal.construct(user_request="Fix bug in calculator", statement="Statement modified")
+    assert goal1.goal_hash != goal3.goal_hash
+
+    goal4 = Goal.construct(user_request="Fix bug in calculator", explicit_criteria=["Must pass tests"])
+    assert goal1.goal_hash != goal4.goal_hash
+
+
+def test_j3b_step1_goal_hash_status_invariance():
+    goal_pending = Goal.construct(
+        user_request="Add feature X",
+        explicit_criteria=["Feature X passes unit test"],
+    )
+    goal_fulfilled = goal_pending.with_status(GoalStatus.FULFILLED)
+    goal_unfulfilled = goal_pending.with_status(GoalStatus.UNFULFILLED)
+
+    assert goal_pending.status != goal_fulfilled.status
+    assert goal_pending.goal_hash == goal_fulfilled.goal_hash
+    assert goal_pending.goal_hash == goal_unfulfilled.goal_hash
+
+
+def test_j3b_step1_structured_plan_goal_domain_property():
+    goal = Goal.construct(
+        user_request="Implement caching",
+        explicit_criteria=["Redis cache integrated"],
+    )
+    plan = StructuredPlan.create(
+        goal=goal.statement,
+        steps=[],
+        metadata={"goal_domain": goal.to_dict()},
+    )
+    reconstructed_goal = plan.goal_domain
+    assert reconstructed_goal is not None
+    assert reconstructed_goal.statement == goal.statement
+    assert reconstructed_goal.user_request == goal.user_request
+    assert reconstructed_goal.goal_hash == goal.goal_hash
+
+
+def test_j3b_step1_structured_plan_goal_hash_property():
+    goal = Goal.construct(user_request="Run lint checks")
+    plan1 = StructuredPlan.create(
+        goal=goal.statement,
+        steps=[],
+        metadata={"goal_domain": goal.to_dict(), "goal_hash": goal.goal_hash},
+    )
+    assert plan1.goal_hash == goal.goal_hash
+
+    # Metadata fallback when only goal_hash string is stored
+    plan2 = StructuredPlan.create(
+        goal="Run lint checks",
+        steps=[],
+        metadata={"goal_hash": "ghash_1234567890abcdef"},
+    )
+    assert plan2.goal_hash == "ghash_1234567890abcdef"
+
+
+def test_j3b_step1_goal_hash_criteria_order_determinism():
+    crit_a = AcceptanceCriterion(criterion_id="crit_a", description="Alpha", criteria_type=AcceptanceCriteriaType.EXPLICIT)
+    crit_b = AcceptanceCriterion(criterion_id="crit_b", description="Beta", criteria_type=AcceptanceCriteriaType.EXPLICIT)
+
+    goal_order1 = Goal(statement="Task", user_request="Task", criteria=(crit_a, crit_b))
+    goal_order2 = Goal(statement="Task", user_request="Task", criteria=(crit_b, crit_a))
+
+    assert goal_order1.goal_hash == goal_order2.goal_hash
+
+
+def test_j3b_step1_serialization_roundtrip_preserves_hash():
+    goal1 = Goal.construct(
+        user_request="Verify DB migration",
+        explicit_criteria=["Tables created successfully"],
+    )
+    goal_dict = goal1.to_dict()
+    goal2 = Goal.from_dict(goal_dict)
+
+    assert goal2 == goal1
+    assert goal2.goal_hash == goal1.goal_hash

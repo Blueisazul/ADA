@@ -25,11 +25,12 @@ class DummyPlanner:
     def __init__(self, step: PlanStep) -> None:
         self.step = step
 
-    def plan(self, objective: str, extra_context: str = "") -> StructuredPlan:
-        return StructuredPlan(plan_id="p1", goal=objective, steps=[self.step])
+    def plan(self, goal: Any, extra_context: str = "", execution_intent: Any = None) -> StructuredPlan:
+        statement = goal.statement if hasattr(goal, "statement") else str(goal)
+        meta = {"goal_domain": goal.to_dict(), "goal_hash": goal.goal_hash} if hasattr(goal, "to_dict") else {}
+        return StructuredPlan(plan_id="p1", goal=statement, steps=[self.step], metadata=meta)
 
-
-    def replan(self, previous_plan: Any, failed_step: Any, evidence: str = "", reason: str = "") -> StructuredPlan:
+    def replan(self, previous_plan: Any, failed_step: Any, evidence: str = "", reason: str = "", goal: Any = None) -> StructuredPlan:
         raise RuntimeError("Replan exhausted in test")
 
 

@@ -341,6 +341,8 @@ def test_replanning_preserves_intent_id():
     )
     planner = StructuredPlanner(model_or_llm_client=mock_model)
 
+    from ada.domain.goal import Goal
+    g_auth = Goal.construct("Goal")
     initial_plan = StructuredPlan.create(
         goal="Goal",
         steps=[
@@ -354,7 +356,9 @@ def test_replanning_preserves_intent_id():
         ],
         intent_id="intent_replan_789",
         execution_intent=intent,
+        metadata={"goal_domain": g_auth.to_dict(), "goal_hash": g_auth.goal_hash},
     )
+
     failed_step = initial_plan.steps[0]
 
     revised_plan = planner.replan(

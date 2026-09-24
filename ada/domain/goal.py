@@ -8,6 +8,8 @@ Agnostic of LLMs, filesystem I/O, network, or persistence runtimes.
 
 from dataclasses import dataclass, field
 from enum import Enum
+import hashlib
+import json
 import uuid
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -177,6 +179,36 @@ class GoalEvaluationResult:
         )
 
 
+def compute_goal_hash(goal: "Goal") -> str:
+    """
+    Calculates the deterministic SHA-256 integrity hash of a Goal's WHAT definition.
+    Ignores runtime state (status, goal_id container, timestamps, evidence).
+    Canonical payload sorts criteria deterministically by criterion_id.
+    """
+    sorted_criteria = sorted(goal.criteria, key=lambda c: c.criterion_id)
+    canonical_payload = {
+        "statement": goal.statement.strip(),
+        "user_request": goal.user_request.strip(),
+        "criteria": [
+            {
+                "criterion_id": c.criterion_id,
+                "description": c.description.strip(),
+                "criteria_type": c.criteria_type.value if hasattr(c.criteria_type, "value") else str(c.criteria_type),
+            }
+            for c in sorted_criteria
+        ],
+    }
+    encoded_bytes = json.dumps(
+        canonical_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+
+    digest = hashlib.sha256(encoded_bytes).hexdigest()[:16]
+    return f"ghash_{digest}"
+
+
 @dataclass(frozen=True)
 class Goal:
     """
@@ -200,6 +232,51 @@ class Goal:
             object.__setattr__(self, "status", GoalStatus(self.status))
         if not self.goal_id:
             object.__setattr__(self, "goal_id", f"goal_{uuid.uuid4().hex[:8]}")
+
+    @classmethod
+    def construct(
+        cls,
+        user_request: str,
+        statement: Optional[str] = None,
+        explicit_criteria: Optional[List[str]] = None,
+    ) -> "Goal":
+        """
+        Canonical domain constructor for User Goal representation.
+        Normalizes request text and creates immutable explicit acceptance criteria.
+        Does NOT call LLMs, inspect workspace files, or invent synthetic criteria.
+        """
+        if not user_request or not isinstance(user_request, str) or not user_request.strip():
+            raise ValueError("user_request must be a non-empty string")
+
+        clean_request = user_request.strip()
+        clean_statement = (statement or clean_request).strip()
+
+        criteria_list: List[AcceptanceCriterion] = []
+        if explicit_criteria:
+            for text in explicit_criteria:
+                if text and isinstance(text, str) and text.strip():
+                    clean_text = text.strip()
+                    crit_id = f"crit_{hashlib.sha256(clean_text.encode('utf-8')).hexdigest()[:8]}"
+                    criteria_list.append(
+                        AcceptanceCriterion(
+                            criterion_id=crit_id,
+                            description=clean_text,
+                            criteria_type=AcceptanceCriteriaType.EXPLICIT,
+                        )
+                    )
+
+
+        return cls(
+            statement=clean_statement,
+            user_request=clean_request,
+            criteria=tuple(criteria_list),
+            status=GoalStatus.PENDING,
+        )
+
+    @property
+    def goal_hash(self) -> str:
+        """Returns the deterministic SHA-256 integrity hash of this Goal."""
+        return compute_goal_hash(self)
 
     @property
     def explicit_criteria(self) -> Tuple[AcceptanceCriterion, ...]:

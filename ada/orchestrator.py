@@ -9,6 +9,7 @@ from ada.events import Event, EventType
 from ada.agent.loop import AgentLoop
 from ada.agent.state import AgentState
 from ada.core.models import Project, Task, RecoveryAction, RecoveryDecision
+from ada.domain.goal import Goal
 from ada.planning.models import (
     PlanState,
     PlanStepState,
@@ -17,6 +18,7 @@ from ada.planning.models import (
     AuthorizedPlanScope,
     PlanAuthorizedScope,
 )
+
 from ada.planning.planner import QwenPlanner, StructuredPlanner
 from ada.checkpoint.git_backend import compute_sha256
 from ada.planning.policy import ExecutionIntent
@@ -363,7 +365,7 @@ class PlanDrivenOrchestrator:
 
     def run_planned_task(
         self,
-        objective: str,
+        objective: Union[Goal, str],
         verification_specs: Optional[Dict[str, VerificationSpec]] = None,
         state: Optional[AgentState] = None,
         extra_context: str = "",
@@ -372,6 +374,15 @@ class PlanDrivenOrchestrator:
         """
         Executes a planned task using PLAN -> EXECUTE -> VERIFY -> REPLAN.
         """
+        if isinstance(objective, Goal):
+            canonical_goal = objective
+        elif isinstance(objective, str) and objective.strip():
+            canonical_goal = Goal.construct(user_request=objective)
+        else:
+            raise ValueError("objective must be a Goal instance or non-empty string")
+
+        raw_obj_str = canonical_goal.statement
+
         if not extra_context and state:
             from ada.planning.policy import extract_conversation_context
             extra_context = extract_conversation_context(state)
@@ -379,17 +390,17 @@ class PlanDrivenOrchestrator:
         if execution_intent is None:
             from ada.planning.policy import extract_execution_intent
             active_mode = getattr(state, "active_mode", "CODE") if state else "CODE"
-            execution_intent = extract_execution_intent(objective, active_mode=active_mode)
+            execution_intent = extract_execution_intent(raw_obj_str, active_mode=active_mode)
 
-        if state and (not state.messages or state.messages[-1].get("content") != objective):
-            state.messages.append({"role": "user", "content": objective})
+        if state and (not state.messages or state.messages[-1].get("content") != raw_obj_str):
+            state.messages.append({"role": "user", "content": raw_obj_str})
 
         # Single Context Owner: Build initial ContextQuery and CompactContext
         repo_map_text = ""
         if getattr(self, "context_engine", None):
             try:
                 from ada.context.models import ContextQuery
-                c_query = ContextQuery(query=objective, workspace_root=self.workspace, max_tokens=1024)
+                c_query = ContextQuery(query=raw_obj_str, workspace_root=self.workspace, max_tokens=1024)
                 compact_ctx = self.context_engine.build_context(c_query)
                 repo_map_text = compact_ctx.repo_map_text
             except Exception:
@@ -403,18 +414,12 @@ class PlanDrivenOrchestrator:
             planner_extra_context = extra_context
 
         # Phase 1: Plan generation under execution_intent constraints
-        import inspect
-        accepts_intent = False
-        try:
-            plan_params = inspect.signature(self.planner.plan).parameters
-            accepts_intent = "execution_intent" in plan_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in plan_params.values())
-        except Exception:
-            accepts_intent = False
+        initial_plan = self.planner.plan(
+            goal=canonical_goal,
+            extra_context=planner_extra_context,
+            execution_intent=execution_intent,
+        )
 
-        if accepts_intent:
-            initial_plan = self.planner.plan(objective, extra_context=planner_extra_context, execution_intent=execution_intent)
-        else:
-            initial_plan = self.planner.plan(objective, extra_context=planner_extra_context)
 
         # Defensive enforcement: LLM / Dummy planners cannot relax ExecutionIntent restrictions
         if execution_intent and (execution_intent.read_only or not execution_intent.mutation_allowed):
@@ -892,6 +897,7 @@ class PlanDrivenOrchestrator:
                 reason=reason,
             )
         except Exception as replan_err:
+
             current_plan.state = PlanState.FAILED
             current_plan.metadata["replan_error"] = str(replan_err)
             self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
@@ -911,12 +917,13 @@ class PlanDrivenOrchestrator:
                         step.allowed_tools = ["read_files", "search"]
 
         try:
-            self.validator.validate(revised)
+            self.validator.validate(revised, previous_plan=current_plan)
         except Exception as val_err:
             revised.state = PlanState.FAILED
             revised.metadata["replan_error"] = f"Validation failed after replan: {val_err}"
             self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": revised.state.value})
-            return revised, active_scope, False
+            return current_plan, active_scope, False
+
 
         ws = getattr(self, "workspace", None)
 

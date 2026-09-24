@@ -128,9 +128,11 @@ class TestContextGovernanceIsolation(unittest.TestCase):
     def test_intent_scope_violation_triggers_immediate_cancellation(self):
         """If plan paths exceed execution_intent target_paths, task is cancelled immediately with INTENT_SCOPE_VIOLATION."""
         class ScopeExceedingPlanner:
-            def plan(self, objective, extra_context="", execution_intent=None):
+            def plan(self, goal, extra_context="", execution_intent=None):
+                statement = goal.statement if hasattr(goal, "statement") else str(goal)
+                meta = {"goal_domain": goal.to_dict(), "goal_hash": goal.goal_hash} if hasattr(goal, "to_dict") else {}
                 return StructuredPlan.create(
-                    goal=objective,
+                    goal=statement,
                     steps=[
                         PlanStep(
                             id="step_1",
@@ -141,6 +143,7 @@ class TestContextGovernanceIsolation(unittest.TestCase):
                         )
                     ],
                     execution_intent=execution_intent,
+                    metadata=meta,
                 )
 
         planner = ScopeExceedingPlanner()

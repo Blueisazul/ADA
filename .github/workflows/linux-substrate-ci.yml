@@ -1,0 +1,57 @@
+name: ADA Linux Substrate & Validation CI
+
+on:
+  push:
+    branches: [develop/0.4, main, master]
+  pull_request:
+    branches: [develop/0.4, main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-bubblewrap-validation:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install bubblewrap (OSS Linux sandbox)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          bwrap --version
+
+      - name: Install ADA with optional studio and data extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[studio,data]" pytest
+
+      - name: Run native Linux bubblewrap validation tests
+        run: pytest -m linux_native -v
+
+      - name: Run multiplatform substrate, Developer Studio, Goal Contract, and Data & Knowledge suites
+        run: |
+          pytest tests/test_execution_substrate_multiplatform.py \
+                 tests/test_model_streaming.py \
+                 tests/test_job_runner.py \
+                 tests/test_api_http_sse.py \
+                 tests/test_patch_multihunk.py \
+                 tests/test_git_governed_mutations.py \
+                 tests/test_web_search_oss.py \
+                 tests/test_web_studio_ui.py \
+                 tests/test_ad09_goal_contract.py \
+                 tests/test_knowledge_core.py \
+                 tests/test_analytics_engine.py \
+                 tests/test_knowledge_api_and_tools.py \
+                 tests/test_knowledge_ui.py -q

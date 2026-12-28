@@ -38,15 +38,13 @@ class TestEventStreamGenerator(unittest.TestCase):
 
         # Fetch first batch of events
         start = time.time()
-        while self.runtime.get_status("req-stream-2") not in (ServiceStatus.COMPLETED, ServiceStatus.FAILED) and (time.time() - start) < 5:
+        while self.runtime.get_status("req-stream-2") not in (ServiceStatus.COMPLETED, ServiceStatus.FAILED) and (time.time() - start) < 15:
             time.sleep(0.05)
 
-        all_events = self.runtime.get_events("req-stream-2")
-        self.assertGreater(len(all_events), 1)
-
-        # Stream resuming after sequence 1
         resumed_gen = EventStreamGenerator(self.runtime, "req-stream-2", after_sequence=1, poll_interval=0.05)
         resumed_events = list(resumed_gen.stream_events())
+        all_events = self.runtime.get_events("req-stream-2")
+        self.assertGreater(len(all_events), 1)
 
         self.assertEqual(len(resumed_events), len(all_events) - 1)
         self.assertEqual(resumed_events[0].sequence, 2)

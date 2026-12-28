@@ -6,6 +6,7 @@ Centralizes the composition, wiring, validation, and freezing of the 9 productio
 from __future__ import annotations
 
 from pathlib import Path
+import os
 from typing import Any, Callable, Dict, Optional
 
 from ada.security.capabilities import Capability
@@ -27,7 +28,13 @@ from ada.tools.filesystem.read import read_files
 from ada.tools.registry import ToolRegistry, ToolRegistryError
 from ada.tools.search.text import search
 from ada.tools.web.fetch import ControlledWebTool
-from ada.tools.web.search import JsonFileSearchProvider, MockSearchProvider, normalize_search_results
+from ada.tools.web.search import (
+    DisabledSearchProvider,
+    JsonFileSearchProvider,
+    MockSearchProvider,
+    SearXNGSearchProvider,
+    normalize_search_results,
+)
 
 # Explicit, deterministic mapping from canonical ToolCapability to legacy Capability
 CANONICAL_TO_LEGACY_CAPABILITY_MAP: Dict[ToolCapability, Capability] = {
@@ -75,7 +82,7 @@ def derive_legacy_approval(
     Derives legacy requires_approval callable from canonical ToolDefinition.approval metadata.
     """
     if definition.name == "git":
-        return lambda arguments: arguments.get("operation") == "create_branch"
+        return lambda arguments: arguments.get("operation") in {"create_branch", "stage", "commit", "checkout"}
     if definition.name == "fetch_web":
         return lambda arguments: network_policy.requires_approval(arguments.get("url", "")) if network_policy else True
     if definition.approval == ToolApprovalRequirement.ALWAYS:
@@ -131,10 +138,13 @@ def build_canonical_tool_registry(
     s_provider = search_provider
     if s_provider is None:
         results_file = getattr(config, "search_results_file", None)
+        searxng_url = getattr(config, "searxng_url", None) or os.environ.get("ADA_SEARXNG_URL", "").strip()
         if results_file:
             s_provider = JsonFileSearchProvider(Path(results_file))
+        elif searxng_url:
+            s_provider = SearXNGSearchProvider(base_url=searxng_url, timeout_seconds=s_timeout)
         else:
-            s_provider = MockSearchProvider(entries=[])
+            s_provider = DisabledSearchProvider()
 
     # 3. Construct handlers
     def _read_files_handler(paths: Any) -> Any:
@@ -146,8 +156,14 @@ def build_canonical_tool_registry(
     def _search_handler(query: str, path: str = "") -> Any:
         return search(workspace, query, path)
 
-    def _apply_patch_handler(path: str, content: str, expected_old: Optional[str] = None) -> Any:
-        return apply_patch(workspace, path, content, expected_old)
+    def _apply_patch_handler(
+        path: str,
+        content: Optional[str] = None,
+        expected_old: Optional[str] = None,
+        hunks: Optional[Any] = None,
+        dry_run: bool = False,
+    ) -> Any:
+        return apply_patch(workspace, path, content=content, expected_old=expected_old, hunks=hunks, dry_run=dry_run)
 
     def _shell_handler(executable: str, arguments: Any, network_mode: str = "deny") -> Any:
         return shell(workspace, policy, executable, arguments, cmd_timeout, max_chars, network_mode)

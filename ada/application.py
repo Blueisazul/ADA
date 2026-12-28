@@ -153,6 +153,8 @@ def build_orchestrated_application(
         workspace=workspace,
         event_stream=event_stream,
         checkpoint_manager=dispatcher.checkpoint_manager,
+        policy_engine=dispatcher.policy_engine,
+        session_store=dispatcher.session_store,
     )
     return orchestrator, loop, workspace
 

@@ -393,6 +393,12 @@ class ToolDispatcher:
             if obs and hasattr(obs, "metadata") and isinstance(obs.metadata, dict):
                 obs.metadata["execution_id"] = exec_id
 
+            if store and target_session_id and hasattr(store, "update_execution_attempt_status"):
+                try:
+                    store.update_execution_attempt_status(exec_id, "COMPLETED" if obs.success else "FAILED")
+                except Exception:
+                    pass
+
             if return_observation:
                 # Post-mutation record & Audit
                 if self.checkpoint_manager and is_mutating and target_path_str and obs.success:

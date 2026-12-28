@@ -95,6 +95,7 @@ class TestPlanDrivenOrchestrator(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_1_valid_plan_execution_success(self) -> None:
+        (self.workspace / "readme.txt").write_text("workspace ok", encoding="utf-8")
         step1 = PlanStep(id="step_1", objective="Inspect workspace", allowed_tools=["list_files"], verification_criteria=["V1"])
         step2 = PlanStep(id="step_2", objective="Read code", dependencies=["step_1"], allowed_tools=["read_files"], verification_criteria=["V2"])
         plan = StructuredPlan.create(goal="Valid task", steps=[step1, step2])
@@ -108,7 +109,11 @@ class TestPlanDrivenOrchestrator(unittest.TestCase):
             workspace=self.workspace,
         )
 
-        res = orchestrator.run_planned_task("Valid task")
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("readme.txt")]),
+            "step_2": VerificationSpec([FileExistsCheck("readme.txt")]),
+        }
+        res = orchestrator.run_planned_task("Valid task", verification_specs=specs)
         self.assertTrue(res.success)
         self.assertEqual(res.status, PlanState.COMPLETED)
         self.assertEqual(len(self.agent_loop.executed_objectives), 2)

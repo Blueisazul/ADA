@@ -264,8 +264,13 @@ class TestEventStream(unittest.TestCase):
 
         self.mock_model.complete.return_value = ModelResponse(text="Done step1", tool_calls=[])
         state = AgentState(session_id="orch_sess")
-
-        res = orchestrator.run_planned_task("Do task", state=state)
+        (self.workspace / "ok.txt").write_text("ok", encoding="utf-8")
+        from ada.verification.engine import VerificationSpec, FileExistsCheck
+        res = orchestrator.run_planned_task(
+            "Do task",
+            state=state,
+            verification_specs={"step1": VerificationSpec([FileExistsCheck("ok.txt")])},
+        )
         self.assertTrue(res.success)
         self.assertGreater(len(events), 0)
 
@@ -336,8 +341,13 @@ class TestEventStream(unittest.TestCase):
 
         self.mock_model.complete.return_value = ModelResponse(text="Done s1", tool_calls=[])
         state = AgentState(session_id="exact_orch")
-
-        res = orchestrator.run_planned_task("Task", state=state)
+        (self.workspace / "ok.txt").write_text("ok", encoding="utf-8")
+        from ada.verification.engine import VerificationSpec, FileExistsCheck
+        res = orchestrator.run_planned_task(
+            "Task",
+            state=state,
+            verification_specs={"s1": VerificationSpec([FileExistsCheck("ok.txt")])},
+        )
         self.assertTrue(res.success)
 
         step_starts = [e for e in events if e.type == EventType.STEP_START]
@@ -351,4 +361,3 @@ class TestEventStream(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

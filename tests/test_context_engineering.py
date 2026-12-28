@@ -302,6 +302,10 @@ class TestContextEngineeringUnit(unittest.TestCase):
         self.assertEqual(res.status, VerificationStatus.FAILED)
 
 
+import pytest
+
+
+@pytest.mark.ollama
 class TestContextEngineeringRealOllama(unittest.TestCase):
     """
     Real E2E Integration Test running local Qwen3 8B via Ollama

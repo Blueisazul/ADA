@@ -52,6 +52,7 @@ class PlanStep:
     allowed_tools: List[str] = field(default_factory=list)
     affected_paths: List[str] = field(default_factory=list)
     verification_criteria: List[str] = field(default_factory=list)
+    criterion_ids: List[str] = field(default_factory=list)
     attempts: int = 0
     last_error: Optional[str] = None
     result: Optional[str] = None
@@ -66,6 +67,7 @@ class PlanStep:
             "allowed_tools": list(self.allowed_tools),
             "affected_paths": list(self.affected_paths),
             "verification_criteria": list(self.verification_criteria),
+            "criterion_ids": list(self.criterion_ids),
             "attempts": self.attempts,
             "last_error": self.last_error,
             "result": self.result,
@@ -88,6 +90,7 @@ class PlanStep:
             allowed_tools=[str(t).strip() for t in data.get("allowed_tools", [])],
             affected_paths=[str(p).strip() for p in data.get("affected_paths", [])],
             verification_criteria=[str(c).strip() for c in data.get("verification_criteria", [])],
+            criterion_ids=[str(cid).strip() for cid in data.get("criterion_ids", []) if str(cid).strip()],
             attempts=int(data.get("attempts", 0)),
             last_error=data.get("last_error"),
             result=data.get("result"),

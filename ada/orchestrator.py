@@ -9,7 +9,20 @@ from ada.events import Event, EventType
 from ada.agent.loop import AgentLoop
 from ada.agent.state import AgentState
 from ada.core.models import Project, Task, RecoveryAction, RecoveryDecision
-from ada.domain.goal import Goal
+from ada.domain.goal import (
+    AcceptanceCriteriaType,
+    AcceptanceCriterion,
+    Goal,
+    GoalEvaluationResult,
+    GoalStatus,
+    RecommendedAction,
+)
+from ada.recovery.evidence import EvidenceCollector
+from ada.recovery.advisor import RecoveryAdvisor, RecoveryDecisionProposal
+from ada.recovery.classification import RecoveryClassifier
+from ada.recovery.projection import TrajectoryProjectionEngine
+from ada.recovery.reconciliation import PhysicalReconciler
+from ada.evaluation.evaluator import DeterministicGoalEvaluator
 from ada.planning.models import (
     PlanState,
     PlanStepState,
@@ -138,6 +151,7 @@ class OrchestratorResult:
     step_results: Dict[str, StepExecutionResult]
     revisions_count: int
     cancellation_reason: Optional[str] = None
+    goal_evaluation: Optional[GoalEvaluationResult] = None
 
 
 @dataclass
@@ -181,6 +195,12 @@ def format_orchestrator_result(result: OrchestratorResult) -> str:
             lines.append(f"   Verificación fallida: {st_res.verification_result.summary}")
 
     lines.append(f"\nResumen: {result.summary}")
+    if result.goal_evaluation is not None:
+        ge = result.goal_evaluation
+        rec = ge.recommended_action.value if ge.recommended_action else "NONE"
+        lines.append(f"Evaluación del objetivo: {ge.status.value} (acción recomendada: {rec})")
+        if ge.rationale:
+            lines.append(f"Detalle evaluación: {ge.rationale}")
     return "\n".join(lines)
 
 
@@ -206,6 +226,8 @@ class PlanDrivenOrchestrator:
         context_engine: Optional[Any] = None,
         policy_engine: Optional[Any] = None,
         session_store: Optional[Any] = None,
+        evidence_collector: Optional[EvidenceCollector] = None,
+        goal_evaluator: Optional[DeterministicGoalEvaluator] = None,
     ) -> None:
         self.planner = planner
         self.agent_loop = agent_loop
@@ -219,6 +241,12 @@ class PlanDrivenOrchestrator:
         self.context_engine = context_engine
         self.policy_engine = policy_engine
         self.session_store = session_store
+        self.evidence_collector = evidence_collector or EvidenceCollector()
+        self.goal_evaluator = goal_evaluator or DeterministicGoalEvaluator()
+        self.trajectory_projector = TrajectoryProjectionEngine()
+        self.reconciler = PhysicalReconciler()
+        self.recovery_classifier = RecoveryClassifier()
+        self.recovery_advisor = RecoveryAdvisor()
         if self.context_engine is None:
             try:
                 from ada.context.engine import ContextEngine
@@ -304,11 +332,21 @@ class PlanDrivenOrchestrator:
         checkpoint_id: Optional[str] = None,
     ) -> VerificationSpec:
         """Resolves the VerificationSpec for a given step using deterministic checks."""
+        step_crit_ids = [str(c).strip() for c in (getattr(step, "criterion_ids", None) or []) if str(c).strip()]
+
         # A. If explicit VerificationSpec exists for this step.id: return it directly
         if verification_specs and step.id in verification_specs:
-            return verification_specs[step.id]
+            explicit_spec = verification_specs[step.id]
+            for idx, chk in enumerate(getattr(explicit_spec, "checks", []) or []):
+                if not getattr(chk, "criterion_id", None):
+                    chk.criterion_id = (
+                        step_crit_ids[idx % len(step_crit_ids)]
+                        if step_crit_ids
+                        else f"crit_tech_{step.id}_{idx}"
+                    )
+            return explicit_spec
 
-        # B. If no explicit spec and no affected_paths: return empty spec
+        # B. If no explicit spec and no affected_paths: return empty spec (UNVERIFIED, never auto-pass)
         if not step.affected_paths:
             return VerificationSpec([])
 
@@ -361,6 +399,13 @@ class PlanDrivenOrchestrator:
             if clean_rel.lower().endswith(".py"):
                 checks.append(PythonSyntaxCheck(relative_path=clean_rel))
 
+        for idx, chk in enumerate(checks):
+            if not getattr(chk, "criterion_id", None):
+                chk.criterion_id = (
+                    step_crit_ids[idx % len(step_crit_ids)]
+                    if step_crit_ids
+                    else f"crit_tech_{step.id}_{idx}"
+                )
         return VerificationSpec(checks)
 
     def run_planned_task(
@@ -419,6 +464,12 @@ class PlanDrivenOrchestrator:
             extra_context=planner_extra_context,
             execution_intent=execution_intent,
         )
+
+        # AD-09: Adopt structured AcceptanceCriteria produced by planner when user request had none
+        if not canonical_goal.criteria:
+            planned_goal = getattr(initial_plan, "goal_domain", None)
+            if planned_goal is not None and getattr(planned_goal, "criteria", None):
+                canonical_goal = planned_goal
 
 
         # Defensive enforcement: LLM / Dummy planners cannot relax ExecutionIntent restrictions
@@ -657,6 +708,19 @@ class PlanDrivenOrchestrator:
 
         step_results: Dict[str, StepExecutionResult] = {}
         revisions_count = 0
+        goal_evaluation_result: Optional[GoalEvaluationResult] = None
+        last_step_vspec: Optional[VerificationSpec] = None
+
+        # Ensure session exists in session_store for foreign-key integrity on ExecutionAttempt persistence
+        if self.session_store is not None and session_id:
+            try:
+                if self.session_store.load(session_id) is None:
+                    from ada.sessions.models import Session
+                    self.session_store.save(
+                        Session(session_id=session_id, messages=[], workspace_path=str(self.workspace))
+                    )
+            except Exception:
+                pass
 
         while current_plan.state in (PlanState.RUNNING, PlanState.REPLANNING):
             self._update_blocked_steps(current_plan)
@@ -665,11 +729,76 @@ class PlanDrivenOrchestrator:
             if not ready_steps:
                 all_completed = all(s.status == PlanStepState.COMPLETED for s in current_plan.steps)
                 if all_completed and current_plan.steps:
-                    current_plan.state = PlanState.COMPLETED
+                    # Phase 1.1 / J.5: Binding Goal Evaluation before declaring COMPLETED
+                    goal_evaluation_result = self._evaluate_goal_state(
+                        canonical_goal=canonical_goal,
+                        current_plan=current_plan,
+                        step_results=step_results,
+                        session_id=session_id,
+                        final_vspec=last_step_vspec,
+                    )
+                    if goal_evaluation_result is not None and goal_evaluation_result.status == GoalStatus.FULFILLED:
+                        current_plan.state = PlanState.COMPLETED
+                        self._emit(EventType.STATE_CHANGE, session_id, {
+                            "plan_state": current_plan.state.value,
+                            "goal_status": goal_evaluation_result.status.value,
+                        })
+                        break
+                    elif (
+                        goal_evaluation_result is not None
+                        and goal_evaluation_result.recommended_action == RecommendedAction.REPLAN
+                    ):
+                        if revisions_count < self.max_plan_revisions and hasattr(self.planner, "replan"):
+                            failed_anchor = current_plan.steps[-1]
+                            evidence = (
+                                f"Goal evaluation status={goal_evaluation_result.status.value}: "
+                                f"{goal_evaluation_result.rationale}. "
+                                f"Missing requirements: {list(goal_evaluation_result.missing_requirements)}"
+                            )
+                            revised_plan, new_scope, can_continue = self._handle_replan(
+                                current_plan=current_plan,
+                                failed_step=failed_anchor,
+                                evidence=evidence,
+                                reason=f"Goal not fulfilled: {goal_evaluation_result.status.value}",
+                                session_id=session_id,
+                                execution_intent=execution_intent,
+                                active_scope=active_scope,
+                            )
+                            current_plan = revised_plan
+                            active_scope = new_scope
+                            self.active_scope = active_scope
+                            revisions_count += 1
+                            if can_continue:
+                                continue
+                            break
+                        current_plan.state = PlanState.FAILED
+                        current_plan.metadata["failure_reason"] = f"GOAL_{goal_evaluation_result.status.value}"
+                        self._emit(EventType.STATE_CHANGE, session_id, {
+                            "plan_state": current_plan.state.value,
+                            "goal_status": goal_evaluation_result.status.value,
+                        })
+                        break
+                    else:
+                        # UNKNOWN or WAIT_FOR_USER: never declare success/COMPLETED without evidence
+                        g_status = goal_evaluation_result.status.value if goal_evaluation_result else GoalStatus.UNKNOWN.value
+                        rec_act = (
+                            goal_evaluation_result.recommended_action.value
+                            if (goal_evaluation_result and goal_evaluation_result.recommended_action)
+                            else RecommendedAction.WAIT_FOR_USER.value
+                        )
+                        current_plan.state = PlanState.BLOCKED
+                        current_plan.metadata["failure_reason"] = f"GOAL_{g_status}"
+                        current_plan.metadata["recommended_action"] = rec_act
+                        self._emit(EventType.STATE_CHANGE, session_id, {
+                            "plan_state": current_plan.state.value,
+                            "goal_status": g_status,
+                            "recommended_action": rec_act,
+                        })
+                        break
                 else:
                     current_plan.state = PlanState.FAILED
-                self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
-                break
+                    self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
+                    break
 
             current_step = ready_steps[0]
             current_step.status = PlanStepState.RUNNING
@@ -687,25 +816,66 @@ class PlanDrivenOrchestrator:
             # Capture step baseline for affected_paths strictly BEFORE AgentLoop runs
             step_baseline = self._capture_step_baseline(current_step)
 
-            # 1. EXECUTE via AgentLoop
+            # 1. EXECUTE via AgentLoop (propagating governed step context when supported)
             import inspect
             accepts_project_ctx = False
+            accepts_governed_ctx = False
             try:
                 target_fn = getattr(self.agent_loop.run, "side_effect", None) or self.agent_loop.run
                 loop_params = inspect.signature(target_fn).parameters
-                accepts_project_ctx = "project_context" in loop_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in loop_params.values())
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in loop_params.values())
+                accepts_project_ctx = "project_context" in loop_params or has_var_kw
+                accepts_governed_ctx = "authorized_scope" in loop_params and "step_id" in loop_params
             except Exception:
                 accepts_project_ctx = False
+                accepts_governed_ctx = False
 
+            run_kwargs: Dict[str, Any] = {"state": state}
             if accepts_project_ctx:
-                agent_output = self.agent_loop.run(current_step.objective, state=state, project_context=repo_map_text)
-            else:
-                agent_output = self.agent_loop.run(current_step.objective, state=state)
+                run_kwargs["project_context"] = repo_map_text
+            if accepts_governed_ctx:
+                has_canonical_scope = (
+                    active_scope is not None
+                    and hasattr(active_scope, "authorized_tools")
+                    and hasattr(active_scope, "intent_id")
+                )
+                eff_intent_id = (
+                    getattr(execution_intent, "intent_id", "")
+                    or (getattr(active_scope, "intent_id", "") if active_scope else "")
+                )
+                eff_plan_rev = (
+                    getattr(active_scope, "plan_revision", getattr(current_plan, "revision", revisions_count))
+                    if active_scope is not None
+                    else getattr(current_plan, "revision", revisions_count)
+                )
+                if has_canonical_scope and eff_intent_id:
+                    run_kwargs.update({
+                        "authorized_scope": active_scope,
+                        "is_planned_step": True,
+                        "intent_id": eff_intent_id,
+                        "plan_id": current_plan.plan_id,
+                        "plan_revision": eff_plan_rev,
+                        "step_id": current_step.id,
+                        "step_attempt": current_step.attempts,
+                    })
+                run_kwargs["session_id"] = session_id
+                if self.session_store is not None:
+                    run_kwargs["session_store"] = self.session_store
+                if current_step.allowed_tools:
+                    run_kwargs["allowed_tools"] = list(current_step.allowed_tools)
+
+            agent_output = self.agent_loop.run(current_step.objective, **run_kwargs)
 
             # Check if AgentLoop terminated prematurely with error
             if hasattr(self.agent_loop, "_active_state") and self.agent_loop._active_state:
                 st = self.agent_loop._active_state
                 if st.termination and st.termination.reason != "completed":
+                    proposal = self._assess_step_failure_recovery(
+                        session_id=session_id,
+                        current_plan=current_plan,
+                        failed_step=current_step,
+                        checkpoint_id=checkpoint_id,
+                    )
                     if self.checkpoint_manager and checkpoint_id:
                         self.checkpoint_manager.rollback(checkpoint_id)
                     current_step.status = PlanStepState.FAILED
@@ -717,6 +887,18 @@ class PlanDrivenOrchestrator:
                         error=current_step.last_error,
                     )
                     self._update_blocked_steps(current_plan)
+                    if (
+                        proposal is not None
+                        and proposal.proposed_decision.action == RecoveryAction.HUMAN_INTERVENTION
+                        and not checkpoint_id
+                    ):
+                        self.resolve_recovery_proposal(
+                            proposal,
+                            session_id=session_id,
+                            execution_intent=execution_intent,
+                            current_plan=current_plan,
+                        )
+                        break
 
                     # Trigger replan for execution failure if budget remains
                     if revisions_count < self.max_plan_revisions:
@@ -757,6 +939,7 @@ class PlanDrivenOrchestrator:
                 step_baseline=step_baseline,
                 checkpoint_id=checkpoint_id,
             )
+            last_step_vspec = step_vspec
             v_res = self.verification_engine.verify(project=project, task=task, spec=step_vspec)
 
             step_results[current_step.id] = StepExecutionResult(
@@ -774,6 +957,13 @@ class PlanDrivenOrchestrator:
                 self._emit(EventType.VERIFICATION_PASS, session_id, {"step_id": current_step.id, "summary": v_res.summary})
                 self._emit(EventType.STEP_COMPLETE, session_id, {"step_id": current_step.id, "objective": current_step.objective})
             else:
+                self._assess_step_failure_recovery(
+                    session_id=session_id,
+                    current_plan=current_plan,
+                    failed_step=current_step,
+                    checkpoint_id=checkpoint_id,
+                    verification_result=v_res,
+                )
                 if self.checkpoint_manager and checkpoint_id:
                     self.checkpoint_manager.rollback(checkpoint_id)
                 current_step.status = PlanStepState.FAILED
@@ -815,8 +1005,33 @@ class PlanDrivenOrchestrator:
                     self._emit(EventType.STATE_CHANGE, session_id, {"plan_state": current_plan.state.value})
                     break
 
-        success = (current_plan.state == PlanState.COMPLETED)
-        summary = "Planned task completed successfully." if success else f"Orchestrator finished with state {current_plan.state.value}."
+        # Ensure goal_evaluation_result is always computed even on early FAILED/CANCELLED exit
+        if goal_evaluation_result is None and canonical_goal is not None:
+            goal_evaluation_result = self._evaluate_goal_state(
+                canonical_goal=canonical_goal,
+                current_plan=current_plan,
+                step_results=step_results,
+                session_id=session_id,
+                final_vspec=last_step_vspec,
+            )
+
+        success = (
+            current_plan.state == PlanState.COMPLETED
+            and goal_evaluation_result is not None
+            and goal_evaluation_result.status == GoalStatus.FULFILLED
+        )
+        if success:
+            summary = "Planned task completed and goal fulfilled with verified evidence."
+        elif goal_evaluation_result is not None and goal_evaluation_result.status != GoalStatus.FULFILLED:
+            summary = (
+                f"Orchestrator finished with plan state {current_plan.state.value} "
+                f"and goal status {goal_evaluation_result.status.value}: {goal_evaluation_result.rationale}"
+            )
+        else:
+            summary = f"Orchestrator finished with state {current_plan.state.value}."
+
+        self.last_executed_plan = current_plan
+        self.last_goal_evaluation = goal_evaluation_result
 
         return OrchestratorResult(
             success=success,
@@ -826,7 +1041,211 @@ class PlanDrivenOrchestrator:
             step_results=step_results,
             revisions_count=revisions_count,
             cancellation_reason=current_plan.metadata.get("cancellation_reason"),
+            goal_evaluation=goal_evaluation_result,
         )
+
+    def _evaluate_goal_state(
+        self,
+        canonical_goal: Optional[Goal],
+        current_plan: StructuredPlan,
+        step_results: Dict[str, StepExecutionResult],
+        session_id: str,
+        final_vspec: Optional[VerificationSpec] = None,
+    ) -> Optional[GoalEvaluationResult]:
+        """Collects final physical/verification evidence and runs DeterministicGoalEvaluator."""
+        if canonical_goal is None:
+            return None
+
+        target_paths_set: Set[str] = set()
+        for step in current_plan.steps:
+            for p in getattr(step, "affected_paths", []):
+                if p:
+                    target_paths_set.add(str(p))
+        if hasattr(current_plan, "target_files") and current_plan.target_files:
+            for p in current_plan.target_files:
+                if p:
+                    target_paths_set.add(str(p))
+
+        if canonical_goal.criteria:
+            import re
+            for crit in canonical_goal.criteria:
+                if crit.description:
+                    matches = re.findall(
+                        r"(?:ensure|remove|delete|create|modify|check|file)\s+[`'\"]?([a-zA-Z0-9_\-\.\/]+\.[a-zA-Z0-9]+)[`'\"]?",
+                        crit.description,
+                        re.IGNORECASE,
+                    )
+                    for m in matches:
+                        target_paths_set.add(m)
+
+        eval_project = Project(name="ADA Workspace", workspace=str(self.workspace))
+        raw_plan_id = getattr(current_plan, "plan_id", None)
+        safe_task_id = (
+            raw_plan_id.strip()
+            if isinstance(raw_plan_id, str) and raw_plan_id.strip()
+            else f"plan_eval_{session_id or 'default'}"
+        )
+        eval_task = Task(
+            task_id=safe_task_id,
+            project_id=eval_project.project_id,
+            title=canonical_goal.statement,
+        )
+
+        final_evidence = self.evidence_collector.collect(
+            session_id=session_id,
+            workspace_root=self.workspace,
+            target_paths=sorted(list(target_paths_set)),
+            checkpoint_manager=self.checkpoint_manager,
+            verification_engine=self.verification_engine,
+            verification_spec=final_vspec,
+            project=eval_project,
+            task=eval_task,
+        )
+
+        # Propagate criterion-linked verification check facts from active steps of current_plan
+        active_step_ids = {s.id for s in current_plan.steps}
+        derived_technical_criteria: List[AcceptanceCriterion] = []
+        seen_crit_ids: Set[str] = set()
+        verification_summary: List[Dict[str, Any]] = []
+        for step_id_key in sorted(step_results.keys()):
+            if active_step_ids and step_id_key not in active_step_ids:
+                continue
+            st_res = step_results[step_id_key]
+            v_res = getattr(st_res, "verification_result", None)
+            if not v_res:
+                continue
+            for chk in getattr(v_res, "checks", []) or []:
+                chk_meta = getattr(chk, "metadata", None) or {}
+                crit_id = chk_meta.get("criterion_id")
+                chk_passed = bool(getattr(chk, "passed", False))
+                chk_details = str(getattr(chk, "details", "") or "")
+                chk_id = str(getattr(chk, "check_id", "") or "")
+                chk_name = str(getattr(chk, "name", "") or chk_id)
+                verification_summary.append({
+                    "step_id": step_id_key,
+                    "check_id": chk_id,
+                    "name": chk_name,
+                    "passed": chk_passed,
+                    "criterion_id": str(crit_id) if crit_id else None,
+                    "details": chk_details,
+                })
+                if crit_id:
+                    cid_str = str(crit_id)
+                    existing = final_evidence.verification_facts.get(cid_str)
+                    if existing is None:
+                        final_evidence.verification_facts[cid_str] = {
+                            "criterion_id": cid_str,
+                            "passed": chk_passed,
+                            "details": chk_details,
+                            "check_id": chk_id,
+                            "check_ids": [chk_id] if chk_id else [],
+                        }
+                    else:
+                        # Strict logical AND: a passing check must NEVER mask a failed check on the same criterion
+                        existing["passed"] = bool(existing.get("passed", False)) and chk_passed
+                        if chk_details:
+                            existing["details"] = f"{existing.get('details', '')}; {chk_details}".strip("; ")
+                        if chk_id:
+                            existing.setdefault("check_ids", []).append(chk_id)
+                    if not canonical_goal.criteria and cid_str not in seen_crit_ids:
+                        seen_crit_ids.add(cid_str)
+                        derived_technical_criteria.append(
+                            AcceptanceCriterion(
+                                criterion_id=cid_str,
+                                description=chk_name or cid_str,
+                                criteria_type=AcceptanceCriteriaType.TECHNICAL,
+                            )
+                        )
+
+        effective_goal = (
+            canonical_goal.with_criteria(tuple(derived_technical_criteria))
+            if (not canonical_goal.criteria and derived_technical_criteria)
+            else canonical_goal
+        )
+
+        eval_result = self.goal_evaluator.evaluate(effective_goal, final_evidence)
+        current_plan.metadata["goal_domain"] = effective_goal.to_dict()
+        current_plan.metadata["goal_hash"] = effective_goal.goal_hash
+        current_plan.metadata["goal_evaluation"] = eval_result.to_dict()
+        current_plan.metadata["verification_summary"] = verification_summary
+
+        self._emit(EventType.STATE_CHANGE, session_id, {
+            "change_type": "goal_evaluated",
+            "plan_id": current_plan.plan_id,
+            "plan_state": current_plan.state.value,
+            "goal_domain": effective_goal.to_dict(),
+            "goal_evaluation": eval_result.to_dict(),
+            "verification_summary": verification_summary,
+        })
+        return eval_result
+
+    def _assess_step_failure_recovery(
+        self,
+        session_id: str,
+        current_plan: StructuredPlan,
+        failed_step: PlanStep,
+        checkpoint_id: Optional[str] = None,
+        verification_result: Optional[VerificationResult] = None,
+    ) -> Optional[RecoveryDecisionProposal]:
+        """
+        Phase 1.2-B: Runs read-only G.3 recovery pipeline (EvidenceCollector ->
+        PhysicalReconciler -> RecoveryClassifier -> RecoveryAdvisor) on step failure,
+        records metadata on the plan, and emits a RECOVERY_PROPOSED state event.
+        """
+        try:
+            from ada.core.models import CertaintyState
+            from ada.recovery.reconciliation import ExecutionReconciliation, PhysicalMatchStatus
+
+            target_paths = [str(p) for p in getattr(failed_step, "affected_paths", []) if p]
+            evidence = self.evidence_collector.collect(
+                session_id=session_id,
+                workspace_root=self.workspace,
+                target_paths=target_paths,
+                checkpoint_manager=self.checkpoint_manager,
+            )
+            cp_fact = evidence.checkpoint_facts.get(checkpoint_id) if checkpoint_id else None
+
+            mutated = any(not wf.no_mutation_evidence for wf in evidence.workspace_facts.values()) if evidence.workspace_facts else False
+            exec_id = f"step_fail_{failed_step.id}_{failed_step.attempts}"
+            reconciliation = ExecutionReconciliation(
+                execution_id=exec_id,
+                action_id=f"act_{failed_step.id}",
+                historical_status="FAILED",
+                physical_match=PhysicalMatchStatus.CONFLICTING if mutated else PhysicalMatchStatus.KNOWN,
+                baseline_unchanged=not mutated,
+                physical_mutation_detected=mutated,
+                verification_passed=(verification_result.passed if verification_result is not None else False),
+            )
+            certainty = CertaintyState.CONFLICTING_PHYSICAL_STATE if mutated else CertaintyState.KNOWN_FAILURE
+            proposal = self.recovery_advisor.advise(
+                session_id=session_id,
+                execution_id=exec_id,
+                certainty=certainty,
+                reconciliation=reconciliation,
+                checkpoint_fact=cp_fact,
+            )
+            current_plan.metadata["last_recovery_proposal"] = {
+                "step_id": failed_step.id,
+                "execution_id": exec_id,
+                "action": proposal.proposed_decision.action.value,
+                "certainty": proposal.certainty_state.value,
+                "rationale": proposal.rationale,
+                "requires_human_approval": proposal.requires_human_approval,
+            }
+            self._emit(
+                EventType.STATE_CHANGE,
+                session_id,
+                {
+                    "event_name": "RECOVERY_PROPOSED",
+                    "step_id": failed_step.id,
+                    "action": proposal.proposed_decision.action.value,
+                    "certainty": proposal.certainty_state.value,
+                    "rationale": proposal.rationale,
+                },
+            )
+            return proposal
+        except Exception:
+            return None
 
     def _merge_completed_steps(self, previous_plan: StructuredPlan, revised_plan: StructuredPlan) -> None:
         """Preserves COMPLETED step states from previous plan into revised plan."""
@@ -1258,7 +1677,7 @@ class PlanDrivenOrchestrator:
         execution_intent: Optional[ExecutionIntent] = None,
         policy_engine: Optional[Any] = None,
         dispatcher: Optional[Any] = None,
-        active_mode: str = "ACT",
+        active_mode: str = "CODE",
         tool_name: Optional[str] = None,
         arguments: Optional[Dict[str, Any]] = None,
         authorized_scope: Optional[Any] = None,
@@ -1615,7 +2034,9 @@ class PlanDrivenOrchestrator:
             if checks:
                 verification_ran = True
                 spec = VerificationSpec(checks=checks)
-                v_res = self.verification_engine.verify(self.workspace, spec)
+                v_project = Project(name="ADA Workspace", workspace=str(self.workspace))
+                v_task = Task(task_id=resolved_step_id, project_id=v_project.project_id, title=resolved_tool)
+                v_res = self.verification_engine.verify(project=v_project, task=v_task, spec=spec)
                 verification_passed = v_res.passed
                 verification_summary = v_res.summary
 
@@ -1686,7 +2107,7 @@ class PlanDrivenOrchestrator:
         execution_intent: Optional[ExecutionIntent] = None,
         policy_engine: Optional[Any] = None,
         checkpoint_id: Optional[str] = None,
-        active_mode: str = "ACT",
+        active_mode: str = "CODE",
         **kwargs: Any,
     ) -> RecoveryDispatchResult:
         """
@@ -1852,7 +2273,9 @@ class PlanDrivenOrchestrator:
 
             if checks:
                 spec = VerificationSpec(checks=checks)
-                v_res = self.verification_engine.verify(self.workspace, spec)
+                v_project = Project(name="ADA Workspace", workspace=str(self.workspace))
+                v_task = Task(task_id=manifest.step_id or cp_id, project_id=v_project.project_id, title=f"rollback:{cp_id}")
+                v_res = self.verification_engine.verify(project=v_project, task=v_task, spec=spec)
                 verification_passed = v_res.passed
                 verification_summary = v_res.summary
 
@@ -1903,10 +2326,40 @@ class PlanDrivenOrchestrator:
 
     def _resolve_replan(self, proposal: Any, session_id: str, execution_intent: Optional[ExecutionIntent] = None, **kwargs: Any) -> RecoveryDispatchResult:
         """
-        REPLAN Handler: Initiates plan revision pipeline.
+        REPLAN Handler (Phase 1.2-B): Initiates governed plan revision pipeline.
         INVARIANT: Must mint a fresh AuthorizedPlanScope via Planner -> PlanValidator -> AuthorizedPlanScope.
         Cannot reuse previous scope silently if plan steps/paths change.
         """
+        plan = kwargs.get("current_plan") or getattr(self, "current_plan", None)
+        failed_step = kwargs.get("failed_step")
+        if plan is not None and failed_step is not None and getattr(self, "planner", None) is not None:
+            evidence = str(kwargs.get("evidence") or getattr(proposal, "rationale", "") or "Recovery REPLAN requested")
+            reason = str(kwargs.get("reason") or getattr(proposal, "rationale", "") or "Recovery REPLAN")
+            scope = kwargs.get("active_scope") or getattr(self, "active_scope", None)
+            revised_plan, new_scope, can_continue = self._handle_replan(
+                current_plan=plan,
+                failed_step=failed_step,
+                evidence=evidence,
+                reason=reason,
+                session_id=session_id,
+                execution_intent=execution_intent,
+                active_scope=scope,
+            )
+            self.active_scope = new_scope
+            return RecoveryDispatchResult(
+                success=can_continue,
+                action=RecoveryAction.REPLAN,
+                handler="_resolve_replan",
+                status="COMPLETED" if can_continue else "REJECTED",
+                rationale="Governed replan executed with fresh AuthorizedPlanScope." if can_continue else f"Governed replan did not continue (state={revised_plan.state.value}).",
+                metadata={
+                    "requires_fresh_authorized_scope": True,
+                    "revised_plan_id": revised_plan.plan_id,
+                    "plan_state": revised_plan.state.value,
+                    "session_id": session_id,
+                },
+            )
+
         return RecoveryDispatchResult(
             success=True,
             action=RecoveryAction.REPLAN,
@@ -1921,27 +2374,87 @@ class PlanDrivenOrchestrator:
 
     def _resolve_reconcile(self, proposal: Any, session_id: str, execution_intent: Optional[ExecutionIntent] = None, **kwargs: Any) -> RecoveryDispatchResult:
         """
-        RECONCILE Handler: Executes read-only evidence gathering / physical state assessment.
-        INVARIANT: Purely read-only. Does NOT execute physical workspace mutations. Does NOT require PolicyEngine authorization.
+        RECONCILE Handler (Phase 1.2-B): Executes read-only physical evidence gathering
+        and optional trajectory reconciliation without workspace mutations or PolicyEngine bypass.
         """
+        target_paths = kwargs.get("target_paths") or []
+        evidence = self.evidence_collector.collect(
+            session_id=session_id,
+            workspace_root=self.workspace,
+            target_paths=list(target_paths),
+            checkpoint_manager=self.checkpoint_manager,
+        )
+        reconciliation_summary: Optional[Dict[str, Any]] = None
+        projection = kwargs.get("projection")
+        if projection is None and self.session_store is not None and hasattr(self.session_store, "list_trajectory_events"):
+            try:
+                events = self.session_store.list_trajectory_events(session_id)
+                if events:
+                    projection = self.trajectory_projector.project(events)
+            except Exception:
+                projection = None
+        if projection is not None:
+            assessment = self.reconciler.reconcile(projection, evidence)
+            reconciliation_summary = {
+                "overall_match": assessment.overall_match.value,
+                "has_conflicts": assessment.has_conflicts,
+                "reconciled_count": len(assessment.execution_reconciliations),
+            }
+
+        self._emit(
+            EventType.STATE_CHANGE,
+            session_id,
+            {
+                "event_name": "RECOVERY_RECONCILED",
+                "workspace_facts_count": len(evidence.workspace_facts),
+                "reconciliation": reconciliation_summary,
+            },
+        )
         return RecoveryDispatchResult(
             success=True,
             action=RecoveryAction.RECONCILE,
             handler="_resolve_reconcile",
             status="DISPATCHED",
-            rationale="Physical reconciliation dispatched for read-only evidence collection.",
+            rationale="Physical reconciliation completed via read-only evidence collection.",
             metadata={
                 "read_only": True,
                 "policy_engine_required": False,
                 "session_id": session_id,
+                "workspace_facts": {k: wf.exists for k, wf in evidence.workspace_facts.items()},
+                "is_git_repo": bool(evidence.git_fact and evidence.git_fact.is_repository),
+                "reconciliation": reconciliation_summary,
             },
         )
 
     def _resolve_wait(self, proposal: Any, session_id: str, execution_intent: Optional[ExecutionIntent] = None, **kwargs: Any) -> RecoveryDispatchResult:
         """
-        WAIT Handler: Persistent control transition pausing execution loop awaiting external condition.
-        Does NOT invoke ExecutionSubstrate, LocalRuntime, or ToolDispatcher.
+        WAIT Handler (Phase 1.2-B): Persistent control transition pausing execution loop
+        awaiting external condition. Persists BLOCKED state and emits STATE_CHANGE event.
         """
+        plan = kwargs.get("current_plan") or getattr(self, "current_plan", None)
+        wait_reason = str(getattr(proposal, "rationale", "") or "Awaiting external state change")
+        if plan is not None:
+            plan.state = PlanState.BLOCKED
+            plan.metadata["wait_reason"] = wait_reason
+            plan.metadata["persistent_wait"] = True
+            if self.session_store is not None and session_id:
+                try:
+                    sess = self.session_store.load(session_id)
+                    if sess is not None:
+                        sess.state.active_plan = plan
+                        self.session_store.save(sess)
+                except Exception:
+                    pass
+
+        self._emit(
+            EventType.STATE_CHANGE,
+            session_id,
+            {
+                "event_name": "RECOVERY_WAIT",
+                "plan_state": PlanState.BLOCKED.value,
+                "reason": wait_reason,
+            },
+        )
         return RecoveryDispatchResult(
             success=True,
             action=RecoveryAction.WAIT,
@@ -1952,15 +2465,39 @@ class PlanDrivenOrchestrator:
                 "control_transition": True,
                 "persistent_wait": True,
                 "session_id": session_id,
+                "wait_reason": wait_reason,
             },
         )
 
     def _resolve_human_intervention(self, proposal: Any, session_id: str, execution_intent: Optional[ExecutionIntent] = None, **kwargs: Any) -> RecoveryDispatchResult:
         """
-        HUMAN_INTERVENTION Handler: Pauses loop for human feedback.
-        INVARIANT: If human subsequently requests physical execution, that execution MUST originate a new ExecutionIntent
-        and pass through PolicyEngine authorization. Human approval does NOT grant generic bypass of PolicyEngine.
+        HUMAN_INTERVENTION Handler (Phase 1.2-B): Pauses execution loop for human feedback.
+        INVARIANT: Persists BLOCKED state, emits event, and never grants PolicyEngine bypass.
         """
+        plan = kwargs.get("current_plan") or getattr(self, "current_plan", None)
+        reason = str(getattr(proposal, "rationale", "") or "Human intervention required")
+        if plan is not None:
+            plan.state = PlanState.BLOCKED
+            plan.metadata["requires_human_input"] = True
+            plan.metadata["human_intervention_reason"] = reason
+            if self.session_store is not None and session_id:
+                try:
+                    sess = self.session_store.load(session_id)
+                    if sess is not None:
+                        sess.state.active_plan = plan
+                        self.session_store.save(sess)
+                except Exception:
+                    pass
+
+        self._emit(
+            EventType.STATE_CHANGE,
+            session_id,
+            {
+                "event_name": "HUMAN_INTERVENTION_REQUIRED",
+                "plan_state": PlanState.BLOCKED.value,
+                "reason": reason,
+            },
+        )
         return RecoveryDispatchResult(
             success=True,
             action=RecoveryAction.HUMAN_INTERVENTION,
@@ -1971,6 +2508,6 @@ class PlanDrivenOrchestrator:
                 "requires_human_input": True,
                 "bypass_policy_engine": False,
                 "session_id": session_id,
+                "reason": reason,
             },
         )
-

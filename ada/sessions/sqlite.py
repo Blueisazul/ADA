@@ -1,5 +1,7 @@
 import json
 import sqlite3
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -31,7 +33,8 @@ class SQLiteSessionStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(self.path)
+        self._lock = threading.RLock()
+        db = self._connect()
         try:
             db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, messages TEXT NOT NULL)")
             cols = [row[1] for row in db.execute("PRAGMA table_info(sessions)").fetchall()]
@@ -83,9 +86,45 @@ class SQLiteSessionStore:
             db.execute("CREATE INDEX IF NOT EXISTS idx_trajectory_execution ON execution_trajectory(execution_id);")
             db.execute("CREATE INDEX IF NOT EXISTS idx_trajectory_causal ON execution_trajectory(causal_root_id);")
 
+            # Phase 2.1 Persistent Jobs & Sequenced Session Events
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    job_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    started_at REAL,
+                    finished_at REAL,
+                    result_json TEXT,
+                    error TEXT,
+                    metadata_json TEXT
+                );
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS idx_jobs_session ON jobs(session_id, created_at DESC);")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);")
+
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS session_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    timestamp REAL NOT NULL
+                );
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS idx_session_events_sid_seq ON session_events(session_id, sequence ASC);")
+
             db.commit()
         finally:
             db.close()
+
+    def _connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=5.0)
+        db.execute("PRAGMA journal_mode=WAL;")
+        db.execute("PRAGMA busy_timeout=5000;")
+        return db
 
     def _prepare_metadata_for_storage(self, state: SessionState) -> Dict[str, Any]:
         raw_meta = dict(getattr(state, "metadata", {}) or {})
@@ -552,3 +591,242 @@ class SQLiteSessionStore:
         if session and session.state:
             session.state.metadata["status"] = "ARCHIVED"
             self.save(session)
+
+    # ------------------------------------------------------------------
+    # Phase 2.1 — Persistent Session Event Log & Async Jobs
+    # ------------------------------------------------------------------
+
+    def list_sessions(self) -> List[Dict[str, Any]]:
+        """Lists all persisted session ids and basic metadata."""
+        with self._lock:
+            db = self._connect()
+            try:
+                rows = db.execute("SELECT id, messages, metadata_json FROM sessions ORDER BY rowid DESC").fetchall()
+            finally:
+                db.close()
+        result: List[Dict[str, Any]] = []
+        for sid, raw_msgs, raw_meta in rows:
+            try:
+                msgs = json.loads(raw_msgs) if raw_msgs else []
+            except Exception:
+                msgs = []
+            try:
+                meta = json.loads(raw_meta) if raw_meta else {}
+            except Exception:
+                meta = {}
+            result.append({
+                "session_id": sid,
+                "message_count": len(msgs),
+                "active_mode": meta.get("active_mode", "CODE"),
+                "workspace_path": meta.get("workspace_path", ""),
+                "status": meta.get("status", "ACTIVE"),
+            })
+        return result
+
+    def append_session_event(
+        self,
+        *,
+        event_id: str,
+        session_id: str,
+        event_type: str,
+        payload: Dict[str, Any],
+        timestamp: float,
+    ) -> int:
+        """Appends a session event and returns its monotonic sequence number."""
+        payload_json = json.dumps(payload or {}, default=str, ensure_ascii=False)
+        with self._lock:
+            db = self._connect()
+            try:
+                cur = db.execute(
+                    """
+                    INSERT INTO session_events (event_id, session_id, event_type, payload_json, timestamp)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (event_id, session_id or "", event_type, payload_json, float(timestamp)),
+                )
+                db.commit()
+                return int(cur.lastrowid)
+            finally:
+                db.close()
+
+    def list_session_events(
+        self,
+        session_id: str,
+        after_sequence: int = 0,
+        limit: int = 500,
+    ) -> List[Dict[str, Any]]:
+        """Retrieves persisted session events strictly after `after_sequence` in ascending order."""
+        with self._lock:
+            db = self._connect()
+            try:
+                rows = db.execute(
+                    """
+                    SELECT sequence, event_id, session_id, event_type, payload_json, timestamp
+                    FROM session_events
+                    WHERE session_id = ? AND sequence > ?
+                    ORDER BY sequence ASC
+                    LIMIT ?
+                    """,
+                    (session_id, int(after_sequence), int(limit)),
+                ).fetchall()
+            finally:
+                db.close()
+        events: List[Dict[str, Any]] = []
+        for seq, eid, sid, etype, pjson, ts in rows:
+            try:
+                payload = json.loads(pjson) if pjson else {}
+            except Exception:
+                payload = {}
+            events.append({
+                "sequence": int(seq),
+                "event_id": eid,
+                "session_id": sid,
+                "type": etype,
+                "payload": payload,
+                "timestamp": float(ts),
+            })
+        return events
+
+    def save_job(self, record: Dict[str, Any]) -> None:
+        """Inserts or updates a persistent JobRecord dictionary."""
+        result_json = json.dumps(record["result"], default=str, ensure_ascii=False) if record.get("result") is not None else None
+        meta_json = json.dumps(record.get("metadata") or {}, default=str, ensure_ascii=False)
+        with self._lock:
+            db = self._connect()
+            try:
+                db.execute(
+                    """
+                    INSERT OR REPLACE INTO jobs (
+                        job_id, session_id, prompt, status, created_at,
+                        started_at, finished_at, result_json, error, metadata_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record["job_id"],
+                        record["session_id"],
+                        record["prompt"],
+                        record["status"],
+                        float(record["created_at"]),
+                        record.get("started_at"),
+                        record.get("finished_at"),
+                        result_json,
+                        record.get("error"),
+                        meta_json,
+                    ),
+                )
+                db.commit()
+            finally:
+                db.close()
+
+    def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        """Loads a single JobRecord dictionary by job_id."""
+        with self._lock:
+            db = self._connect()
+            try:
+                row = db.execute(
+                    """
+                    SELECT job_id, session_id, prompt, status, created_at,
+                           started_at, finished_at, result_json, error, metadata_json
+                    FROM jobs WHERE job_id = ?
+                    """,
+                    (job_id,),
+                ).fetchone()
+            finally:
+                db.close()
+        if not row:
+            return None
+        return self._row_to_job_dict(row)
+
+    def list_jobs(
+        self,
+        session_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Lists persisted jobs filtered optionally by session_id and/or status."""
+        clauses: List[str] = []
+        params: List[Any] = []
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        with self._lock:
+            db = self._connect()
+            try:
+                rows = db.execute(
+                    f"""
+                    SELECT job_id, session_id, prompt, status, created_at,
+                           started_at, finished_at, result_json, error, metadata_json
+                    FROM jobs
+                    {where_sql}
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    tuple(params),
+                ).fetchall()
+            finally:
+                db.close()
+        return [self._row_to_job_dict(r) for r in rows]
+
+    def mark_interrupted_jobs_failed(
+        self,
+        reason: str = "PROCESS_INTERRUPTED_AT_SHUTDOWN",
+    ) -> List[Dict[str, Any]]:
+        """Marks any QUEUED or RUNNING jobs left over from a prior process as FAILED."""
+        now = time.time()
+        with self._lock:
+            db = self._connect()
+            try:
+                rows = db.execute(
+                    """
+                    SELECT job_id, session_id, prompt, status, created_at,
+                           started_at, finished_at, result_json, error, metadata_json
+                    FROM jobs
+                    WHERE status IN ('queued', 'running')
+                    """,
+                ).fetchall()
+                affected = [self._row_to_job_dict(r) for r in rows]
+                if affected:
+                    db.execute(
+                        """
+                        UPDATE jobs
+                        SET status = 'failed', finished_at = ?, error = ?
+                        WHERE status IN ('queued', 'running')
+                        """,
+                        (now, reason),
+                    )
+                    db.commit()
+                    for item in affected:
+                        item["status"] = "failed"
+                        item["finished_at"] = now
+                        item["error"] = reason
+            finally:
+                db.close()
+        return affected
+
+    @staticmethod
+    def _row_to_job_dict(row: Any) -> Dict[str, Any]:
+        try:
+            result = json.loads(row[7]) if row[7] else None
+        except Exception:
+            result = None
+        try:
+            metadata = json.loads(row[9]) if row[9] else {}
+        except Exception:
+            metadata = {}
+        return {
+            "job_id": row[0],
+            "session_id": row[1],
+            "prompt": row[2],
+            "status": row[3],
+            "created_at": float(row[4]),
+            "started_at": float(row[5]) if row[5] is not None else None,
+            "finished_at": float(row[6]) if row[6] is not None else None,
+            "result": result,
+            "error": row[8],
+            "metadata": metadata,
+        }

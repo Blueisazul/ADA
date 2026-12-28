@@ -86,10 +86,21 @@ class TestContextEngineWiring(unittest.TestCase):
         mock_agent_loop.workspace = str(self.workspace)
         mock_agent_loop._active_state = AgentState()
 
+        from ada.verification.engine import VerificationCheckResult
         mock_verification_engine = MagicMock()
         v_res = MagicMock()
         v_res.passed = True
         v_res.summary = "All checks passed"
+        v_res.checks = [
+            VerificationCheckResult(
+                check_id="chk_ctx",
+                name="File Exists: calculator.py",
+                passed=True,
+                required=True,
+                details="exists",
+                metadata={"criterion_id": "crit_ctx_1"},
+            )
+        ]
         mock_verification_engine.verify.return_value = v_res
 
         mock_validator = MagicMock()

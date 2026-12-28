@@ -82,7 +82,16 @@ class ExecutionRouter:
                 )
                 output_text = format_orchestrator_result(result) if hasattr(result, "success") else str(result)
                 success = getattr(result, "success", True)
-                status = "completed" if success else "verification_failed"
+                plan_status = getattr(result, "status", None)
+                plan_status_val = plan_status.value if hasattr(plan_status, "value") else str(plan_status or "")
+                if success:
+                    status = "completed"
+                elif plan_status_val == "CANCELLED":
+                    status = "cancelled"
+                elif plan_status_val == "BLOCKED":
+                    status = "blocked"
+                else:
+                    status = "verification_failed"
                 return mode_used, output_text, success, status
             except Exception as ex:
                 return mode_used, f"Error in orchestration: {ex}", False, "error"

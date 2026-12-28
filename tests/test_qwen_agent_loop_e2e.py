@@ -76,7 +76,8 @@ class TestQwenAgentLoopE2EMock(unittest.TestCase):
         }'''
         client = MockLLMClient([json_resp])
         reasoner = QwenAgentReasoner(client, self.workspace)
-        verifier = VerificationEngine()
+        from ada.verification.engine import VerificationSpec, FileExistsCheck
+        verifier = VerificationEngine(spec=VerificationSpec([FileExistsCheck("calculator.py")]))
         loop = AgentLoop(self.workspace, self.executor, reasoner, verifier, max_iterations=3)
 
         state, history = loop.run("Fix calc", ["python", "-B", "test_calc.py"])
@@ -179,7 +180,8 @@ class TestQwenAgentLoopE2EMock(unittest.TestCase):
         }'''
         client = MockLLMClient([resp1, resp2])
         reasoner = QwenAgentReasoner(client, self.workspace)
-        verifier = VerificationEngine()
+        from ada.verification.engine import VerificationSpec, FileExistsCheck
+        verifier = VerificationEngine(spec=VerificationSpec([FileExistsCheck("calculator.py")]))
         loop = AgentLoop(self.workspace, self.executor, reasoner, verifier, max_iterations=4)
 
         state, history = loop.run("Fix calc", ["python", "-B", "test_calc.py"])
@@ -218,7 +220,8 @@ class TestQwenAgentLoopE2EMock(unittest.TestCase):
         }'''
         client = MockLLMClient([stale_resp, valid_resp])
         reasoner = QwenAgentReasoner(client, self.workspace)
-        verifier = VerificationEngine()
+        from ada.verification.engine import VerificationSpec, FileExistsCheck
+        verifier = VerificationEngine(spec=VerificationSpec([FileExistsCheck("calculator.py")]))
         loop = AgentLoop(self.workspace, self.executor, reasoner, verifier, max_iterations=3)
 
         state, history = loop.run("Fix calculator.py", ["python", "-B", "test_calc.py"])
@@ -289,7 +292,8 @@ class TestQwenAgentLoopRealOllama(unittest.TestCase):
             calc_file, test_file = self._setup_calculator_project()
 
             reasoner = QwenAgentReasoner(ollama_client, self.workspace)
-            verifier = VerificationEngine()
+            from ada.verification.engine import VerificationSpec, FileExistsCheck
+            verifier = VerificationEngine(spec=VerificationSpec([FileExistsCheck("calculator.py")]))
             loop = AgentLoop(self.workspace, self.executor, reasoner, verifier, max_iterations=4)
 
             final_state, history = loop.run("Fix the failing add function in calculator.py so that add(2, 3) == 5", ["python", "-B", "test_calc.py"])

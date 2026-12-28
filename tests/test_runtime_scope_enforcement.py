@@ -410,6 +410,12 @@ def test_17_multiple_scopes_evaluated_independently_per_call(workspace_path: Pat
     audit = AuditLog(path=workspace_path / "audit.json")
     engine = PolicyEngine()
 
+    from ada.sessions.models import Session
+    from ada.sessions.sqlite import SQLiteSessionStore
+
+    store = SQLiteSessionStore(workspace_path / ".ada" / "test_17_sessions.sqlite3")
+    store.save(Session(session_id="sess_17", messages=[], workspace_path=str(workspace_path)))
+
     dispatcher = ToolDispatcher(
         registry=registry,
         policy=policy,
@@ -417,6 +423,8 @@ def test_17_multiple_scopes_evaluated_independently_per_call(workspace_path: Pat
         audit=audit,
         policy_engine=engine,
         active_mode="CODE",
+        active_session_id="sess_17",
+        session_store=store,
     )
 
     scope_a = AuthorizedPlanScope(
@@ -438,17 +446,17 @@ def test_17_multiple_scopes_evaluated_independently_per_call(workspace_path: Pat
     )
 
     # Call with scope_a: read_files allowed, list_files denied
-    obs_a1 = dispatcher.dispatch("read_files", {"paths": ["src/main.py"]}, authorized_scope=scope_a, is_planned_step=True, intent_id="intent_A", plan_id="plan_A", plan_revision=0, return_observation=True)
+    obs_a1 = dispatcher.dispatch("read_files", {"paths": ["src/main.py"]}, authorized_scope=scope_a, is_planned_step=True, intent_id="intent_A", plan_id="plan_A", plan_revision=0, step_id="step_a1", return_observation=True)
     assert obs_a1.success is True
 
-    obs_a2 = dispatcher.dispatch("list_files", {"path": "src"}, authorized_scope=scope_a, is_planned_step=True, intent_id="intent_A", plan_id="plan_A", plan_revision=0, return_observation=True)
+    obs_a2 = dispatcher.dispatch("list_files", {"path": "src"}, authorized_scope=scope_a, is_planned_step=True, intent_id="intent_A", plan_id="plan_A", plan_revision=0, step_id="step_a2", return_observation=True)
     assert obs_a2.success is False
 
     # Call with scope_b: list_files allowed, read_files denied
-    obs_b1 = dispatcher.dispatch("list_files", {"path": "src"}, authorized_scope=scope_b, is_planned_step=True, intent_id="intent_B", plan_id="plan_B", plan_revision=0, return_observation=True)
+    obs_b1 = dispatcher.dispatch("list_files", {"path": "src"}, authorized_scope=scope_b, is_planned_step=True, intent_id="intent_B", plan_id="plan_B", plan_revision=0, step_id="step_b1", return_observation=True)
     assert obs_b1.success is True
 
-    obs_b2 = dispatcher.dispatch("read_files", {"paths": ["src/main.py"]}, authorized_scope=scope_b, is_planned_step=True, intent_id="intent_B", plan_id="plan_B", plan_revision=0, return_observation=True)
+    obs_b2 = dispatcher.dispatch("read_files", {"paths": ["src/main.py"]}, authorized_scope=scope_b, is_planned_step=True, intent_id="intent_B", plan_id="plan_B", plan_revision=0, step_id="step_b2", return_observation=True)
     assert obs_b2.success is False
 
 
@@ -603,6 +611,12 @@ def test_22_positive_e2e_approval_flow_preserves_identity(workspace_path: Path):
     audit = AuditLog(path=workspace_path / "audit.json")
     engine = PolicyEngine()
 
+    from ada.sessions.models import Session
+    from ada.sessions.sqlite import SQLiteSessionStore
+
+    store = SQLiteSessionStore(workspace_path / ".ada" / "test_22_sessions.sqlite3")
+    store.save(Session(session_id="sess_22", messages=[], workspace_path=str(workspace_path)))
+
     dispatcher = ToolDispatcher(
         registry=registry,
         policy=policy,
@@ -610,6 +624,8 @@ def test_22_positive_e2e_approval_flow_preserves_identity(workspace_path: Path):
         audit=audit,
         policy_engine=engine,
         active_mode="CODE",
+        active_session_id="sess_22",
+        session_store=store,
     )
 
     scope = AuthorizedPlanScope(
@@ -631,6 +647,7 @@ def test_22_positive_e2e_approval_flow_preserves_identity(workspace_path: Path):
         intent_id="intent_001",
         plan_id="plan_001",
         plan_revision=1,
+        step_id="step_1",
         return_observation=True,
     )
     assert obs.success is True

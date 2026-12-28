@@ -101,11 +101,11 @@ class TestQwenPhase21DeterministicUnit(unittest.TestCase):
         client = MockLLMClient([resp1])
         reasoner = QwenAgentReasoner(client, self.workspace)
 
-        verifier = VerificationEngine()
         spec = VerificationSpec([
             FileContainsCheck("calculator.py", "if b == 0:"),
             FileContainsCheck("calculator.py", "return None"),
         ])
+        verifier = VerificationEngine(spec=spec)
 
         loop = AgentLoop(self.workspace, self.executor, reasoner, verifier, max_iterations=3)
         state, history = loop.run(
@@ -177,7 +177,7 @@ class TestQwenPhase21DeterministicUnit(unittest.TestCase):
         }'''
         client = MockLLMClient([stale_resp, valid_resp])
         reasoner = QwenAgentReasoner(client, self.workspace)
-        verifier = VerificationEngine()
+        verifier = VerificationEngine(spec=VerificationSpec([FileContainsCheck("calculator.py", "if b == 0:")]))
         loop = AgentLoop(self.workspace, self.executor, reasoner, verifier, max_iterations=4)
 
         state, history = loop.run("Fix divide", ["python", "-B", "test_calculator.py"])
@@ -308,6 +308,10 @@ class TestQwenPhase21DeterministicUnit(unittest.TestCase):
         self.assertFalse(hasattr(reasoner, "os_system"))
 
 
+import pytest
+
+
+@pytest.mark.ollama
 class TestQwenPhase21RealOllama(unittest.TestCase):
     """
     Real E2E Integration Test running local Qwen3 8B via Ollama

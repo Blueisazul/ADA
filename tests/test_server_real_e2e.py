@@ -97,7 +97,7 @@ class TestServerRealE2E(unittest.TestCase):
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "send_message",
-                "params": {"session_id": "sess_e2e", "prompt": "Create sample.txt"},
+                "params": {"session_id": "sess_e2e", "prompt": "Edit"},
             }) + "\n")
             proc.stdin.flush()
 

@@ -20,12 +20,12 @@ class AuditLog:
         if metadata:
             entry.update(_redact(metadata, self.secrets))
         with self.path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(entry, ensure_ascii=True) + "\n")
+            stream.write(json.dumps(entry, ensure_ascii=True, default=str) + "\n")
     
     def record_event(self, event_type: str, message: str, data: dict[str, Any] | None = None) -> None:
         entry = {"time": datetime.now(timezone.utc).isoformat(), "event": event_type, "message": _redact(message, self.secrets), "data": _redact(data or {}, self.secrets)}
         with self.events_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(entry, ensure_ascii=True) + "\n")
+            stream.write(json.dumps(entry, ensure_ascii=True, default=str) + "\n")
 
 
 def _redact(value: object, secrets: tuple[str, ...]) -> object:

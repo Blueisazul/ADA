@@ -47,6 +47,14 @@ class RecommendedAction(str, Enum):
     WAIT_FOR_USER = "WAIT_FOR_USER"
 
 
+def stable_criterion_id(description: str) -> str:
+    """Deterministically derives a stable `crit_<8-hex>` identifier from normalized criterion text."""
+    clean = " ".join((description or "").strip().split())
+    if not clean:
+        raise ValueError("Cannot derive criterion_id from empty description")
+    return f"crit_{hashlib.sha256(clean.encode('utf-8')).hexdigest()[:8]}"
+
+
 @dataclass(frozen=True)
 class AcceptanceCriterion:
     """

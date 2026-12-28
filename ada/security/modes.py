@@ -28,6 +28,7 @@ TOOL_CAPABILITY_MAP: Dict[str, Capability] = {
     "delete_file": Capability.DELETE_WORKSPACE,
     "unlink": Capability.DELETE_WORKSPACE,
     # System execution tools
+    "shell": Capability.EXECUTE_COMMAND,
     "run_tests": Capability.EXECUTE_COMMAND,
     "execute_command": Capability.EXECUTE_COMMAND,
     "run_test": Capability.EXECUTE_COMMAND,
@@ -36,6 +37,11 @@ TOOL_CAPABILITY_MAP: Dict[str, Capability] = {
     "search_web": Capability.NETWORK_ACCESS,
     # Git tools
     "git": Capability.GIT_READ,
+    # Data & Knowledge AI tools (Phase 4.3)
+    "knowledge_search": Capability.READ_WORKSPACE,
+    "dataset_profile": Capability.READ_WORKSPACE,
+    "dataset_query": Capability.READ_WORKSPACE,
+    "knowledge_ingest": Capability.WRITE_WORKSPACE,
 }
 
 
@@ -43,7 +49,7 @@ def get_tool_capability(tool_name: str, arguments: Optional[Dict] = None) -> Opt
     clean_name = str(tool_name).strip().lower()
     if clean_name == "git" and arguments and isinstance(arguments, dict):
         op = arguments.get("operation", "")
-        if op == "create_branch":
+        if op in {"create_branch", "stage", "commit", "checkout"}:
             return Capability.GIT_MUTATE
         return Capability.GIT_READ
     return TOOL_CAPABILITY_MAP.get(clean_name)

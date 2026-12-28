@@ -9,7 +9,7 @@ from ada.agent.context import build_system_prompt, mark_untrusted_result
 from ada.agent.events import AgentEvent, AgentTermination
 from ada.agent.state import AgentState
 from ada.agent.verification import Verification
-from ada.models.base import ModelProvider
+from ada.models.base import ModelProvider, StreamChunk, stream_completion
 from ada.runtime import AgentAction, LocalRuntime, RuntimeObservation, RuntimeProtocol
 from ada.tools.dispatcher import ToolDispatcher
 
@@ -67,7 +67,7 @@ class AgentLoop:
             if hasattr(dispatcher, "runtime") and dispatcher.runtime is not None:
                 self._runtime: RuntimeProtocol = dispatcher.runtime
             else:
-                self._runtime = LocalRuntime()
+                self._runtime = LocalRuntime(dispatcher=dispatcher)
                 dispatcher.runtime = self._runtime
         elif runtime is not None:
             self._runtime = runtime
@@ -99,13 +99,33 @@ class AgentLoop:
         """Returns the governing ToolDispatcher instance."""
         return self._dispatcher
 
-    def run(self, user_message: str, state: Optional[AgentState] = None, project_context: str = "") -> str:
+    def run(
+        self,
+        user_message: str,
+        state: Optional[AgentState] = None,
+        project_context: str = "",
+        *,
+        authorized_scope: Optional[Any] = None,
+        is_planned_step: bool = False,
+        intent_id: str = "",
+        plan_id: str = "",
+        plan_revision: int = 0,
+        step_id: str = "",
+        step_attempt: int = 1,
+        session_id: str = "",
+        session_store: Optional[Any] = None,
+        allowed_tools: Optional[list[str] | tuple[str, ...] | set[str]] = None,
+    ) -> str:
         state = state or AgentState()
         self._active_state = state
+        eff_session_id = session_id or getattr(state, "session_id", "") or ""
+        if eff_session_id and not getattr(state, "session_id", ""):
+            state.session_id = eff_session_id
         if not state.messages:
             state.messages.append({"role": "system", "content": build_system_prompt(Path(self.workspace), project_context=project_context)})
         state.messages.append({"role": "user", "content": user_message})
         state.tool_call_signatures.clear()
+        allowed_tools_set = {str(t).strip().lower() for t in allowed_tools if str(t).strip()} if allowed_tools else None
         turn_iterations = 0
         turn_errors = 0
         while turn_iterations < self.max_iterations:
@@ -116,10 +136,37 @@ class AgentLoop:
             if turn_iterations == 1:
                 self._emit("turn_start", f"Iteración {turn_iterations}", {"iteration": turn_iterations})
             self._emit("model_request", f"Iteración {turn_iterations}", {"iteration": turn_iterations})
+            tool_defs = self._runtime.definitions()
+            if allowed_tools_set is not None:
+                tool_defs = [
+                    td for td in tool_defs
+                    if str((td.get("function") or {}).get("name", td.get("name", ""))).strip().lower() in allowed_tools_set
+                ]
             try:
-                response = self.model.complete(
-                    compact_messages(state.messages, self.max_context_messages, self.max_context_chars, self.max_tool_result_chars),
-                    self._runtime.definitions()
+                compacted = compact_messages(
+                    state.messages,
+                    self.max_context_messages,
+                    self.max_context_chars,
+                    self.max_tool_result_chars,
+                )
+                def _on_stream_chunk(chunk: StreamChunk) -> None:
+                    if chunk.text_delta or chunk.reasoning_delta:
+                        self._emit(
+                            "token_delta",
+                            chunk.text_delta or "",
+                            {
+                                "delta": chunk.text_delta,
+                                "reasoning_delta": chunk.reasoning_delta,
+                                "iteration": turn_iterations,
+                            },
+                        )
+
+                response = stream_completion(
+                    self.model,
+                    compacted,
+                    tools=tool_defs,
+                    on_chunk=_on_stream_chunk if self.event_stream is not None else None,
+                    should_cancel=lambda: bool(state.cancelled),
                 )
             except Exception as error:
                 state.consecutive_errors += 1
@@ -128,6 +175,8 @@ class AgentLoop:
                 if turn_errors >= self.max_errors:
                     return self._terminate(state, "model_error_limit", False, str(error), turn_errors)
                 continue
+            if state.cancelled:
+                return self._terminate(state, "cancelled", True, "Execution was cancelled")
             state.consecutive_errors = 0
             self._emit("model_response", "Model response received", {"tool_calls": len(response.tool_calls), "finish_reason": response.finish_reason})
             if not response.tool_calls:
@@ -162,12 +211,30 @@ class AgentLoop:
                 self._emit("tool_start", call.name, {"arguments": call.arguments})
 
                 canc_sig = getattr(state, "cancellation_signal", None) or getattr(self, "cancellation_signal", None)
+                dispatch_kwargs: dict[str, Any] = {
+                    "cancellation_signal": canc_sig,
+                    "return_observation": True,
+                    "action_id": call.id,
+                }
+                if is_planned_step or authorized_scope is not None or plan_id:
+                    dispatch_kwargs.update({
+                        "authorized_scope": authorized_scope,
+                        "is_planned_step": is_planned_step,
+                        "intent_id": intent_id,
+                        "plan_id": plan_id,
+                        "plan_revision": plan_revision,
+                        "step_id": step_id,
+                        "step_attempt": step_attempt,
+                    })
+                if eff_session_id:
+                    dispatch_kwargs["session_id"] = eff_session_id
+                if session_store is not None:
+                    dispatch_kwargs["session_store"] = session_store
+
                 observation: RuntimeObservation = self.dispatcher.dispatch(
                     call.name,
                     call.arguments,
-                    cancellation_signal=canc_sig,
-                    return_observation=True,
-                    action_id=call.id,
+                    **dispatch_kwargs,
                 )
                 if not getattr(observation, "action_id", None) or observation.action_id.startswith(("blocked_", "unknown_", "invalid_", "denied_", "rejected_", "checkpoint_fail_", "err_")):
                     observation.action_id = call.id
@@ -239,7 +306,9 @@ def _tool_call_signature(name: str, arguments: dict[str, Any]) -> str:
 
 def _map_to_event_type(event_type: str) -> Optional[Any]:
     from ada.events.types import EventType
-    if event_type == "tool_start":
+    if event_type == "token_delta":
+        return EventType.TOKEN_DELTA
+    elif event_type == "tool_start":
         return EventType.TOOL_CALL
     elif event_type == "tool_result":
         return EventType.TOOL_RESULT

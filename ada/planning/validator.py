@@ -103,6 +103,25 @@ class PlanValidator:
             step_ids.add(clean_id)
             step_map[clean_id] = step
 
+        # 1b. AD-09: Validate AcceptanceCriterion uniqueness and step criterion_id traceability
+        goal_domain = getattr(plan, "goal_domain", None)
+        if goal_domain is not None and getattr(goal_domain, "criteria", None):
+            known_crit_ids: Set[str] = set()
+            for crit in goal_domain.criteria:
+                cid = str(getattr(crit, "criterion_id", "") or "").strip()
+                if not cid:
+                    raise PlanValidationError("Goal AcceptanceCriterion must have a non-empty criterion_id.")
+                if cid in known_crit_ids:
+                    raise PlanValidationError(f"Duplicate AcceptanceCriterion ID '{cid}' found in plan goal.")
+                known_crit_ids.add(cid)
+
+            for step_id, step in step_map.items():
+                for linked_cid in getattr(step, "criterion_ids", []) or []:
+                    if linked_cid not in known_crit_ids:
+                        raise PlanValidationError(
+                            f"Step '{step_id}' references unknown AcceptanceCriterion ID '{linked_cid}'."
+                        )
+
         # 2. Validate dependencies & check for self-dependencies and unknown dependencies
         for step_id, step in step_map.items():
             for dep in step.dependencies:

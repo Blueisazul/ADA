@@ -8,7 +8,12 @@ import re
 from typing import Any, Dict, List, Optional
 
 from ada.core.context import ContextBuilder
-from ada.domain.goal import Goal
+from ada.domain.goal import (
+    AcceptanceCriteriaType,
+    AcceptanceCriterion,
+    Goal,
+    stable_criterion_id,
+)
 from ada.planning.adapter import ProviderLLMClientAdapter
 
 from ada.planning.models import (
@@ -31,10 +36,19 @@ CRITICAL RULES:
 4. allowed_tools must ONLY contain valid tools from: "read_files", "list_files", "search", "apply_patch", "run_tests", "shell", "git". Always include "read_files", "search", and "run_tests" for code inspection and verification.
 5. NEVER request forbidden tool names like "cmd", "exec", "powershell".
 6. verification_criteria must be a non-empty list of criteria strings describing how step completion is verified.
+7. acceptance_criteria must be a list of verifiable acceptance criteria for the overall goal, each with a stable "criterion_id" (e.g. "crit_1"), "description", and "criteria_type" ("EXPLICIT", "DERIVED", or "TECHNICAL"). NEVER declare a criterion as satisfied or passed.
+8. Each step should include "criterion_ids" referencing the acceptance_criteria IDs that the step contributes to satisfying.
 
 JSON FORMAT SCHEMA:
 {
   "goal": "<string>",
+  "acceptance_criteria": [
+    {
+      "criterion_id": "crit_1",
+      "description": "calculator.py implements correct division and passes tests",
+      "criteria_type": "EXPLICIT"
+    }
+  ],
   "steps": [
     {
       "id": "step_1",
@@ -42,15 +56,17 @@ JSON FORMAT SCHEMA:
       "dependencies": [],
       "allowed_tools": ["list_files", "read_files", "search", "run_tests"],
       "affected_paths": ["calculator.py"],
-      "verification_criteria": ["Current divide behavior analyzed"]
+      "verification_criteria": ["Current divide behavior analyzed"],
+      "criterion_ids": ["crit_1"]
     },
     {
       "id": "step_2",
       "objective": "<string>",
       "dependencies": ["step_1"],
-      "allowed_tools": ["read_files", "search", "run_tests"],
+      "allowed_tools": ["read_files", "search", "apply_patch", "run_tests"],
       "affected_paths": ["calculator.py"],
-      "verification_criteria": ["Correct return value implemented"]
+      "verification_criteria": ["Correct return value implemented"],
+      "criterion_ids": ["crit_1"]
     }
   ]
 }
@@ -199,8 +215,19 @@ class StructuredPlanner:
                     "- Execution intent is MUTATION_GATED: mutations require user approval before execution."
                 )
 
+        criteria_block = ""
+        if goal.criteria:
+            crit_lines = "\n".join(
+                f"- {c.criterion_id} [{c.criteria_type.value}]: {c.description}"
+                for c in goal.criteria
+            )
+            criteria_block = (
+                "\n\nMANDATORY ACCEPTANCE CRITERIA (PRESERVE EXACT IDs AND LINK STEPS VIA criterion_ids):\n"
+                f"{crit_lines}"
+            )
+
         prompt = (
-            f"{SYSTEM_PLANNING_PROMPT}{gov_block}\n\n"
+            f"{SYSTEM_PLANNING_PROMPT}{gov_block}{criteria_block}\n\n"
             f"OBJECTIVE: {clean_obj}\n\n"
             f"PROJECT CONTEXT:\n{bounded_ctx}\n\n"
             "Produce the JSON plan now:"
@@ -236,9 +263,13 @@ class StructuredPlanner:
                 if not step.allowed_tools:
                     step.allowed_tools = ["read_files", "search"]
 
+        # AD-09: Structured AcceptanceCriterion resolution & step traceability
+        effective_goal = self._resolve_goal_criteria(goal, plan_dict, steps)
+        self._bind_step_criterion_ids(effective_goal, steps)
+
         plan_meta = dict(plan_dict.get("metadata", {}))
-        plan_meta["goal_domain"] = goal.to_dict()
-        plan_meta["goal_hash"] = goal.goal_hash
+        plan_meta["goal_domain"] = effective_goal.to_dict()
+        plan_meta["goal_hash"] = effective_goal.goal_hash
         if execution_intent:
             plan_meta["execution_intent"] = execution_intent.to_dict()
 
@@ -250,6 +281,129 @@ class StructuredPlanner:
             execution_intent=execution_intent,
         )
         return structured_plan
+
+    @staticmethod
+    def _resolve_goal_criteria(
+        goal: Goal,
+        plan_dict: Dict[str, Any],
+        steps: List[PlanStep],
+    ) -> Goal:
+        """
+        Resolves structured AcceptanceCriteria for a Goal without allowing the planner
+        to self-declare satisfaction or mutate already-defined user criteria.
+        """
+        if goal.criteria:
+            return goal
+
+        parsed_criteria: List[AcceptanceCriterion] = []
+        seen_ids: set[str] = set()
+        raw_criteria = plan_dict.get("acceptance_criteria")
+        if isinstance(raw_criteria, list):
+            for entry in raw_criteria:
+                if isinstance(entry, str) and entry.strip():
+                    desc = entry.strip()
+                    cid = stable_criterion_id(desc)
+                    ctype = AcceptanceCriteriaType.DERIVED
+                elif isinstance(entry, dict):
+                    desc = str(entry.get("description") or "").strip()
+                    if not desc:
+                        continue
+                    raw_cid = str(entry.get("criterion_id") or "").strip()
+                    cid = raw_cid if raw_cid else stable_criterion_id(desc)
+                    raw_type = str(entry.get("criteria_type") or AcceptanceCriteriaType.DERIVED.value).strip().upper()
+                    try:
+                        ctype = AcceptanceCriteriaType(raw_type)
+                    except ValueError:
+                        ctype = AcceptanceCriteriaType.DERIVED
+                    # Strictly ignore any planner-claimed status/satisfied/verified fields
+                else:
+                    continue
+
+                if cid in seen_ids:
+                    cid = stable_criterion_id(f"{desc}_{len(parsed_criteria)}")
+                seen_ids.add(cid)
+                parsed_criteria.append(
+                    AcceptanceCriterion(
+                        criterion_id=cid,
+                        description=desc,
+                        criteria_type=ctype,
+                    )
+                )
+
+        if not parsed_criteria:
+            # Derive criteria deterministically from concrete step affected_paths / verification_criteria
+            for step in steps:
+                for p in step.affected_paths:
+                    clean_p = str(p).strip()
+                    if not clean_p:
+                        continue
+                    desc = f"Ensure file {clean_p} is updated and verified"
+                    cid = stable_criterion_id(desc)
+                    if cid not in seen_ids:
+                        seen_ids.add(cid)
+                        parsed_criteria.append(
+                            AcceptanceCriterion(
+                                criterion_id=cid,
+                                description=desc,
+                                criteria_type=AcceptanceCriteriaType.DERIVED,
+                            )
+                        )
+            if not parsed_criteria:
+                for step in steps:
+                    for vc in step.verification_criteria:
+                        clean_vc = str(vc).strip()
+                        if not clean_vc:
+                            continue
+                        cid = stable_criterion_id(clean_vc)
+                        if cid not in seen_ids:
+                            seen_ids.add(cid)
+                            parsed_criteria.append(
+                                AcceptanceCriterion(
+                                    criterion_id=cid,
+                                    description=clean_vc,
+                                    criteria_type=AcceptanceCriteriaType.DERIVED,
+                                )
+                            )
+
+        if parsed_criteria:
+            return goal.with_criteria(tuple(parsed_criteria))
+        return goal
+
+    @staticmethod
+    def _bind_step_criterion_ids(goal: Goal, steps: List[PlanStep]) -> None:
+        """
+        Ensures step.criterion_ids only reference valid criterion_ids in goal.criteria
+        and deterministically links unlinked steps by path/keyword overlap.
+        """
+        valid_ids = {c.criterion_id for c in goal.criteria}
+        if not valid_ids:
+            for step in steps:
+                step.criterion_ids = []
+            return
+
+        for step in steps:
+            cleaned = []
+            for cid in step.criterion_ids:
+                if cid in valid_ids and cid not in cleaned:
+                    cleaned.append(cid)
+            if not cleaned:
+                # Match by affected_paths appearing in criterion descriptions
+                for crit in goal.criteria:
+                    desc_lower = crit.description.lower()
+                    if any(str(p).strip().lower() in desc_lower for p in step.affected_paths if str(p).strip()):
+                        cleaned.append(crit.criterion_id)
+            if not cleaned:
+                # Match by exact verification_criteria description hash
+                for vc in step.verification_criteria:
+                    try:
+                        vc_id = stable_criterion_id(vc)
+                        if vc_id in valid_ids and vc_id not in cleaned:
+                            cleaned.append(vc_id)
+                    except ValueError:
+                        pass
+            if not cleaned and len(goal.criteria) == 1:
+                cleaned.append(goal.criteria[0].criterion_id)
+            step.criterion_ids = cleaned
 
     def replan(
         self,
@@ -279,9 +433,21 @@ class StructuredPlanner:
             "failed_step_objective": failed_step.objective,
         }
 
+        replan_criteria_block = ""
+        if target_goal.criteria:
+            crit_lines = "\n".join(
+                f"- {c.criterion_id} [{c.criteria_type.value}]: {c.description}"
+                for c in target_goal.criteria
+            )
+            replan_criteria_block = (
+                "\nIMMUTABLE ACCEPTANCE CRITERIA (DO NOT MODIFY; LINK REVISED STEPS VIA criterion_ids):\n"
+                f"{crit_lines}\n"
+            )
+
         replan_prompt = (
             f"{SYSTEM_PLANNING_PROMPT}\n\n"
             f"REPLANNING REQUIRED FOR OBJECTIVE: {target_goal.statement}\n"
+            f"{replan_criteria_block}"
             f"REVISION REASON: {reason}\n"
             f"COMPLETED STEPS: {completed_steps}\n"
             f"FAILED STEP: {failed_step.id} ({failed_step.objective})\n\n"
@@ -305,8 +471,12 @@ class StructuredPlanner:
                     allowed_tools=["list_files", "read_files", "search", "run_tests"],
                     affected_paths=failed_step.affected_paths,
                     verification_criteria=["Corrected implementation verified"],
+                    criterion_ids=list(failed_step.criterion_ids),
                 )
             ]
+
+        # Preserve criterion traceability across replans without mutating target_goal
+        self._bind_step_criterion_ids(target_goal, new_steps)
 
         new_revision_idx = previous_plan.revision + 1
         rev_record = PlanRevision(

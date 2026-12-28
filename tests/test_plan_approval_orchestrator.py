@@ -393,7 +393,11 @@ class TestPlanApprovalOrchestrator(unittest.TestCase):
         self.planner.plan.return_value = plan
 
         orchestrator = self._create_orchestrator()
-        result = orchestrator.run_planned_task(prompt, execution_intent=intent)
+        result = orchestrator.run_planned_task(
+            prompt,
+            execution_intent=intent,
+            verification_specs={"step_1": VerificationSpec([FileExistsCheck("calculator.py")])},
+        )
 
         # Plan does not require approval, executes read-only steps directly
         self.assertEqual(self.store.get_pending_count(), 0)
@@ -720,7 +724,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
 
         # Verification fails on step 1, passes on step 2
         failing_spec = VerificationSpec([FileExistsCheck("nonexistent.py")])
-        specs = {"step_1": failing_spec}
+        specs = {
+            "step_1": failing_spec,
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
 
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
@@ -762,7 +769,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
         # Approve initial plan, but reject expanded replan
         self._auto_resolve_all(session_id, [True, False])
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
 
@@ -800,7 +810,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
         state = AgentState(session_id=session_id)
         self._auto_resolve_all(session_id, [True, False])
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
 
@@ -838,7 +851,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
         state = AgentState(session_id=session_id)
         self._auto_resolve_all(session_id, [True])
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
 
@@ -888,7 +904,7 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
 
         specs = {
             "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
-            "step_2": VerificationSpec([]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
         }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
@@ -943,7 +959,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
 
         self.store.request_plan_approval = MagicMock(side_effect=custom_req)
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
 
         # Let replan block on timeout (0.2s)
@@ -972,7 +991,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
         state = AgentState(session_id=session_id)
         self._auto_resolve_all(session_id, [True, False])
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
 
@@ -1010,7 +1032,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
         t.daemon = True
         t.start()
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
 
@@ -1036,7 +1061,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
         state = AgentState(session_id=session_id)
         self._auto_resolve_all(session_id, [True])
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
 
@@ -1063,7 +1091,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
         state = AgentState(session_id=session_id)
         self._auto_resolve_all(session_id, [True, False])
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
 
@@ -1089,7 +1120,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
         session_id = "sess_test_11"
         state = AgentState(session_id=session_id)
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
 
@@ -1166,7 +1200,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
         state = AgentState(session_id=session_id)
         self._auto_resolve_all(session_id, [True])
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
 
@@ -1191,7 +1228,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
 
         session_id = "sess_test_14"
         state = AgentState(session_id=session_id)
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
 
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
@@ -1217,7 +1257,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
         state = AgentState(session_id=session_id)
         self._auto_resolve_all(session_id, [True, False])
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
 
@@ -1242,7 +1285,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
         # Reject the second approval
         self._auto_resolve_all(session_id, [True, False])
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
 
@@ -1285,7 +1331,10 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
         self.store.request_plan_approval = MagicMock(side_effect=spoofed_req)
         self._auto_resolve_all(session_id, [True])
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
 
@@ -1314,7 +1363,7 @@ class TestScopeAuthorizationReplan(_BaseScopeAuthorizationTestCase):
 
         specs = {
             "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
-            "step_2": VerificationSpec([]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
         }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
@@ -1423,7 +1472,7 @@ class TestScopeAuthorizationInvariants(_BaseScopeAuthorizationTestCase):
 
         specs = {
             "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
-            "step_2": VerificationSpec([]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
         }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
@@ -1491,7 +1540,7 @@ class TestScopeAuthorizationInvariants(_BaseScopeAuthorizationTestCase):
 
         specs = {
             "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
-            "step_2": VerificationSpec([]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
         }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
@@ -1727,7 +1776,10 @@ class TestScopeAuthorizationInvariants(_BaseScopeAuthorizationTestCase):
         state = AgentState(session_id=session_id)
         self._auto_resolve_all(session_id, [True, True])
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
 
@@ -1848,7 +1900,10 @@ class TestScopeAuthorizationInvariants(_BaseScopeAuthorizationTestCase):
             return res
         self.store.request_plan_approval = MagicMock(side_effect=tracking_req)
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)
 
@@ -1886,7 +1941,10 @@ class TestScopeAuthorizationInvariants(_BaseScopeAuthorizationTestCase):
         cp_manager = MagicMock()
         cp_manager.prepare_mutation.return_value = MagicMock(success=True)
 
-        specs = {"step_1": VerificationSpec([FileExistsCheck("nonexistent.py")])}
+        specs = {
+            "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
+        }
         orchestrator = self._create_orchestrator()
         orchestrator.checkpoint_manager = cp_manager
 
@@ -1920,7 +1978,7 @@ class TestScopeAuthorizationInvariants(_BaseScopeAuthorizationTestCase):
 
         specs = {
             "step_1": VerificationSpec([FileExistsCheck("nonexistent.py")]),
-            "step_2": VerificationSpec([]),
+            "step_2": VerificationSpec([FileExistsCheck("calculator.py")]),
         }
         orchestrator = self._create_orchestrator()
         result = orchestrator.run_planned_task(prompt, state=state, execution_intent=intent, verification_specs=specs)

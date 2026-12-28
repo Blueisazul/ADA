@@ -26,6 +26,7 @@ class VerificationStatus(str, Enum):
     RUNNING = "RUNNING"
     PASSED = "PASSED"
     FAILED = "FAILED"
+    UNVERIFIED = "UNVERIFIED"
     SKIPPED = "SKIPPED"
     ERROR = "ERROR"
 
@@ -49,16 +50,26 @@ class VerificationCheckResult:
         }
 
 class BaseVerificationCheck:
-    def __init__(self, name: str, required: bool = True, check_id: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        required: bool = True,
+        check_id: Optional[str] = None,
+        criterion_id: Optional[str] = None,
+    ) -> None:
         self.check_id = check_id or f"chk_{uuid.uuid4().hex[:8]}"
         self.name = name
         self.required = required
+        self.criterion_id = criterion_id
 
     def run(self, project: Project, task: Task) -> VerificationCheckResult:
         raise NotImplementedError
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"check_id": self.check_id, "name": self.name, "required": self.required, "type": self.__class__.__name__}
+        data = {"check_id": self.check_id, "name": self.name, "required": self.required, "type": self.__class__.__name__}
+        if self.criterion_id:
+            data["criterion_id"] = self.criterion_id
+        return data
 
 class FileExistsCheck(BaseVerificationCheck):
     def __init__(self, relative_path: str, required: bool = True) -> None:
@@ -425,10 +436,10 @@ class VerificationEngine:
             now = datetime.now(timezone.utc).isoformat()
             return VerificationResult(
                 task_id=task_id,
-                passed=True,
-                status=VerificationStatus.PASSED,
+                passed=False,
+                status=VerificationStatus.UNVERIFIED,
                 summary="No verification checks defined.",
-                details="Auto-passed default verification.",
+                details="Verification cannot pass without explicit verification checks (UNVERIFIED).",
                 checks=[],
                 started_at=started_at,
                 finished_at=now,
@@ -440,6 +451,8 @@ class VerificationEngine:
 
         for chk in active_spec.checks:
             c_res = chk.run(project, task)
+            if getattr(chk, "criterion_id", None) and "criterion_id" not in c_res.metadata:
+                c_res.metadata["criterion_id"] = chk.criterion_id
             check_results.append(c_res)
             if chk.required and not c_res.passed:
                 all_passed = False

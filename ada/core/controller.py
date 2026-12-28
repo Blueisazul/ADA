@@ -112,6 +112,17 @@ class HostController:
             self.checkpoint_manager = getattr(self.orchestrator, "checkpoint_manager", None)
 
         self.session_store = session_store or SQLiteSessionStore(self.workspace / ".ada/sessions.sqlite3")
+        if hasattr(self.orchestrator, "session_store") and getattr(self.orchestrator, "session_store", None) is None:
+            self.orchestrator.session_store = self.session_store
+        if hasattr(self.loop, "dispatcher") and self.loop.dispatcher is not None:
+            if getattr(self.loop.dispatcher, "session_store", None) is None:
+                self.loop.dispatcher.session_store = self.session_store
+            if (
+                hasattr(self.orchestrator, "policy_engine")
+                and getattr(self.orchestrator, "policy_engine", None) is None
+                and getattr(self.loop.dispatcher, "policy_engine", None) is not None
+            ):
+                self.orchestrator.policy_engine = self.loop.dispatcher.policy_engine
         self._active_sessions: Dict[str, Tuple[Session, AgentState]] = {}
 
 
@@ -277,6 +288,14 @@ class HostController:
             )
 
             session.messages = list(state.messages)
+            goal_eval_dict = None
+            if mode_used == "planned_orchestration":
+                last_plan = getattr(self.orchestrator, "last_executed_plan", None)
+                if last_plan is not None and session.state is not None:
+                    session.state.active_plan = last_plan
+                last_eval = getattr(self.orchestrator, "last_goal_evaluation", None)
+                if last_eval is not None and hasattr(last_eval, "to_dict"):
+                    goal_eval_dict = last_eval.to_dict()
             self.session_store.save(session)
 
             summary_text = output_text[:200] if output_text else ""
@@ -292,6 +311,10 @@ class HostController:
                 )
             )
 
+            res_meta: Dict[str, Any] = {"cancelled": state.cancelled}
+            if goal_eval_dict is not None:
+                res_meta["goal_evaluation"] = goal_eval_dict
+
             return HostResult(
                 session_id=session_id,
                 success=success,
@@ -301,7 +324,7 @@ class HostController:
                 mode_used=mode_used,
                 iterations=state.iterations,
                 errors=state.consecutive_errors,
-                metadata={"cancelled": state.cancelled},
+                metadata=res_meta,
             )
         finally:
             if sub_handle is not None:
@@ -435,13 +458,87 @@ class HostController:
                 self.orchestrator.active_scope = None
             return None
 
-        # 6 / T7, T8 Interrupted Execution (RUNNING, REPLANNING) -> FAILED with PROCESS_INTERRUPTED_AT_SHUTDOWN
+        # 6 / T7, T8 Interrupted Execution (RUNNING, REPLANNING) -> G.3 read-only reconciliation + FAILED fail-closed
         if plan.state in (PlanState.RUNNING, PlanState.REPLANNING):
+            try:
+                from ada.core.models import CertaintyState
+                from ada.recovery.advisor import RecoveryAdvisor
+                from ada.recovery.classification import RecoveryClassifier
+                from ada.recovery.evidence import EvidenceCollector
+                from ada.recovery.projection import TrajectoryProjectionEngine
+                from ada.recovery.reconciliation import ExecutionReconciliation, PhysicalMatchStatus, PhysicalReconciler
+
+                collector = getattr(self.orchestrator, "evidence_collector", None) or EvidenceCollector()
+                target_paths = list(getattr(plan, "affected_paths", []) or [])
+                evidence = collector.collect(
+                    session_id=session.session_id,
+                    workspace_root=self.workspace,
+                    target_paths=target_paths,
+                    checkpoint_manager=self.checkpoint_manager,
+                )
+                advisor = RecoveryAdvisor()
+                proposal = None
+                if hasattr(self.session_store, "list_trajectory_events"):
+                    events = self.session_store.list_trajectory_events(session.session_id)
+                    if events:
+                        proj = TrajectoryProjectionEngine().project(events)
+                        assessment = PhysicalReconciler().reconcile(proj, evidence)
+                        if assessment.execution_reconciliations:
+                            last_exec_id, last_rec = next(reversed(assessment.execution_reconciliations.items()))
+                            cert = RecoveryClassifier().classify(last_rec)
+                            proposal = advisor.advise(
+                                session_id=session.session_id,
+                                execution_id=last_exec_id,
+                                certainty=cert,
+                                reconciliation=last_rec,
+                            )
+                if proposal is None:
+                    mutated = any(not wf.no_mutation_evidence for wf in evidence.workspace_facts.values()) if evidence.workspace_facts else False
+                    rec = ExecutionReconciliation(
+                        execution_id=f"interrupted_{plan.plan_id}",
+                        action_id="interrupted_shutdown",
+                        historical_status="STARTED",
+                        physical_match=PhysicalMatchStatus.CONFLICTING if mutated else PhysicalMatchStatus.UNKNOWN,
+                        baseline_unchanged=not mutated,
+                        physical_mutation_detected=mutated,
+                        verification_passed=None,
+                    )
+                    cert = CertaintyState.CONFLICTING_PHYSICAL_STATE if mutated else CertaintyState.UNKNOWN_PHYSICAL_STATE
+                    proposal = advisor.advise(
+                        session_id=session.session_id,
+                        execution_id=rec.execution_id,
+                        certainty=cert,
+                        reconciliation=rec,
+                    )
+                plan.metadata["recovery_proposal"] = {
+                    "execution_id": proposal.execution_id,
+                    "action": proposal.proposed_decision.action.value,
+                    "certainty": proposal.certainty_state.value,
+                    "rationale": proposal.rationale,
+                    "requires_human_approval": proposal.requires_human_approval,
+                }
+            except Exception:
+                pass
+
             plan.state = PlanState.FAILED
             plan.metadata["cancellation_reason"] = "PROCESS_INTERRUPTED_AT_SHUTDOWN"
             if hasattr(self.orchestrator, "active_scope"):
                 self.orchestrator.active_scope = None
             self.session_store.save(session)
+            try:
+                self.event_stream.publish(
+                    Event.create(
+                        session_id=session.session_id,
+                        event_type=EventType.STATE_CHANGE,
+                        payload={
+                            "event_name": "SESSION_INTERRUPTED_RECONCILED",
+                            "plan_id": plan.plan_id,
+                            "recovery_proposal": plan.metadata.get("recovery_proposal"),
+                        },
+                    )
+                )
+            except Exception:
+                pass
             return None
 
         # 8 / T10 DRAFT plan with 0 or more steps -> RESTORE YES, AUTHORIZATION NO, RESUME NO

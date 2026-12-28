@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
-from ada.models.base import ModelProvider, ModelResponse, get_model_capabilities
+from ada.models.base import ModelProvider, ModelResponse, StreamChunk, get_model_capabilities, stream_completion
 from ada.models.capabilities import ModelCapabilities
 from ada.models.exceptions import ModelCapabilityError, ModelUnavailableError
 from ada.models.openai_compatible import ProviderConnectionError
@@ -143,6 +143,34 @@ class ModelRouter:
         except TypeError:
             # Backward compatibility with providers that only accept (messages, tools)
             return provider.complete(messages, tools=tools or [])
+
+    def complete_stream(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        response_format: dict[str, Any] | None = None,
+    ) -> Iterator[StreamChunk]:
+        """
+        Streaming completion respecting ModelRouter privacy policy (local / cloud / auto).
+        Falls back to single-chunk synchronous complete() if the active provider does not
+        implement complete_stream().
+        """
+        provider = self.get_active_provider()
+        stream_fn = getattr(provider, "complete_stream", None)
+        if callable(stream_fn):
+            try:
+                yield from stream_fn(messages, tools=tools, response_format=response_format)
+            except TypeError:
+                yield from stream_fn(messages, tools=tools)
+            return
+
+        response = self._call_provider(provider, messages, tools, response_format)
+        yield StreamChunk(
+            text_delta=response.text or "",
+            reasoning_delta=response.reasoning or "",
+            done=True,
+            response=response,
+        )
 
     def check_connection(self) -> None:
         if self.mode == "local":

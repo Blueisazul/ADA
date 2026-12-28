@@ -16,13 +16,37 @@ _DANGEROUS_PATTERNS = (
 )
 
 
-def validate_git_operation(operation: str, name: str | None = None) -> None:
-    allowed = {"status", "diff", "diff_stat", "branch", "log", "create_branch"}
+MUTATING_GIT_OPERATIONS = frozenset({"create_branch", "stage", "commit", "checkout"})
+
+
+def validate_git_operation(
+    operation: str,
+    name: str | None = None,
+    *,
+    paths: list[str] | tuple[str, ...] | None = None,
+    message: str | None = None,
+) -> None:
+    allowed = {"status", "diff", "diff_stat", "branch", "log", "create_branch", "stage", "commit", "checkout"}
     if operation not in allowed:
         raise GitPolicyError(f"Git operation is not allowed: {operation}")
-    if operation == "create_branch":
+    if operation in {"create_branch", "checkout"}:
         if not name or not re.fullmatch(r"[A-Za-z0-9._/-]+", name) or name.startswith("-") or ".." in name:
             raise GitPolicyError("Invalid Git branch name")
+    elif operation == "stage":
+        if not paths or not isinstance(paths, (list, tuple)):
+            raise GitPolicyError("Git stage requires a non-empty list of workspace paths")
+        for p in paths:
+            s = str(p).strip()
+            if not s or s.startswith("-") or ".." in s.replace("\\", "/").split("/"):
+                raise GitPolicyError(f"Invalid Git stage path: {p}")
+    elif operation == "commit":
+        msg = (message or "").strip()
+        if not msg:
+            raise GitPolicyError("Git commit requires a non-empty commit message")
+        if len(msg) > 500:
+            raise GitPolicyError("Git commit message exceeds 500 characters")
+        if msg.startswith("-"):
+            raise GitPolicyError("Git commit message cannot start with '-'")
 
 
 def validate_git_command(command: str) -> None:

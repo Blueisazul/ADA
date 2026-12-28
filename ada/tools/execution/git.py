@@ -8,7 +8,9 @@ from pathlib import Path
 
 from ada.security.capabilities import Capability
 from ada.security.git_policy import GitPolicyError, validate_git_operation
+from ada.security.path_policy import resolve_workspace_path
 from ada.security.permissions import Policy
+from ada.security.secret_policy import assert_not_secret
 
 
 _SENSITIVE_PATH = re.compile(r"(?:^|[\s/])(?:\.env(?:\..*)?|.*(?:secret|credential|token|password).*|.*\.pem|.*\.key)$", re.IGNORECASE)
@@ -56,19 +58,38 @@ class GitTool:
         self.timeout = timeout
         self.max_output_chars = max_output_chars
 
-    def execute(self, operation: str, limit: int = 10, name: str | None = None) -> GitResult:
+    def execute(
+        self,
+        operation: str,
+        limit: int = 10,
+        name: str | None = None,
+        paths: list[str] | None = None,
+        message: str | None = None,
+    ) -> GitResult:
         if not self.policy.allows(Capability.USE_GIT):
             raise PermissionError("Git capability is disabled")
-        validate_git_operation(operation, name)
+        validate_git_operation(operation, name, paths=paths, message=message)
         self._validate_repository()
-        args = {
-            "status": ["status", "--short"],
-            "diff": ["diff", "--no-ext-diff"],
-            "diff_stat": ["diff", "--stat", "--no-ext-diff"],
-            "branch": ["branch", "--show-current"],
-            "log": ["log", f"-{max(1, min(limit, 50))}", "--oneline", "--decorate"],
-            "create_branch": ["branch", name or ""],
-        }[operation]
+        if operation == "stage":
+            safe_paths: list[str] = []
+            for p in (paths or []):
+                resolved = resolve_workspace_path(self.workspace, p)
+                assert_not_secret(resolved, operation="git stage")
+                safe_paths.append(resolved.relative_to(self.workspace).as_posix())
+            args = ["add", "--", *safe_paths]
+        elif operation == "commit":
+            args = ["commit", "-m", (message or "").strip()]
+        elif operation == "checkout":
+            args = ["checkout", name or ""]
+        else:
+            args = {
+                "status": ["status", "--short"],
+                "diff": ["diff", "--no-ext-diff"],
+                "diff_stat": ["diff", "--stat", "--no-ext-diff"],
+                "branch": ["branch", "--show-current"],
+                "log": ["log", f"-{max(1, min(limit, 50))}", "--oneline", "--decorate"],
+                "create_branch": ["branch", name or ""],
+            }[operation]
         return self._run(operation, args)
 
     def _validate_repository(self) -> None:
@@ -95,61 +116,46 @@ class GitTool:
 
     def _run_process(self, args: list[str]) -> subprocess.CompletedProcess[str]:
         """
-        Executes git executable under HOST_CONTAINED mode with Win32 Job Object limits.
-
-        Substrate Contract Note:
-        - Git operates in HOST_CONTAINED mode because Windows Git dependencies (DLLs in Program Files)
-          cannot run inside AppContainer without system-wide ACL modifications.
-        - NetworkMode.DENY specified in ExecutionSpec is a declarative requirement and is NOT
-          physically enforced at the OS level by the HOST_CONTAINED substrate.
+        Executes git executable under HOST_CONTAINED mode via multiplatform SandboxManager
+        on both Windows (Win32 Job Objects) and Linux (POSIX RLIMIT + process group kill).
         """
-        if sys.platform == "win32":
-            from ada.tools.execution.sandbox_manager import SandboxManager, ExecutionSpec
-            from ada.tools.execution.sandbox import NetworkMode
+        from ada.tools.execution.sandbox_manager import SandboxManager, ExecutionSpec
+        from ada.tools.execution.sandbox import NetworkMode
+        from ada.tools.execution.types import ExecutionMode
 
-            from ada.tools.execution.types import ExecutionMode
+        git_executable = shutil.which("git")
+        if not git_executable:
+            raise GitExecutionError(
+                "Git executable is not available in environment",
+                {"operation": args[0] if args else "unknown", "workspace": str(self.workspace), "error": "executable_not_found"},
+            )
+        try:
+            exec_spec = ExecutionSpec(
+                executable=git_executable,
+                arguments=tuple(args),
+                cwd=self.workspace,
+                env=None,
+                timeout_seconds=self.timeout,
+                max_output_chars=self.max_output_chars,
+                network_mode=NetworkMode.DENY,
+                execution_mode=ExecutionMode.HOST_CONTAINED,
+            )
+            manager = SandboxManager()
+            res = manager.execute(exec_spec)
 
-            git_executable = shutil.which("git")
-            if not git_executable:
-                raise GitExecutionError(
-                    "Git executable is not available in environment",
-                    {"operation": args[0] if args else "unknown", "workspace": str(self.workspace), "error": "executable_not_found"},
-                )
-            try:
-                exec_spec = ExecutionSpec(
-                    executable=git_executable,
-                    arguments=tuple(args),
-                    cwd=self.workspace,
-                    env=None,
-                    timeout_seconds=self.timeout,
-                    max_output_chars=self.max_output_chars,
-                    network_mode=NetworkMode.DENY,
-                    execution_mode=ExecutionMode.HOST_CONTAINED,
-                )
-                manager = SandboxManager()
-                res = manager.execute(exec_spec)
-
-                if res.timed_out:
-                    raise GitExecutionError(
-                        f"Git command timed out after {self.timeout:g}s",
-                        {"operation": args[0] if args else "unknown", "workspace": str(self.workspace), "error": "timeout"},
-                    )
-                return subprocess.CompletedProcess(["git", *args], res.exit_code, res.stdout, res.stderr)
-            except GitExecutionError:
-                raise
-            except Exception as error:
-                raise GitExecutionError(
-                    f"Git execution failed: {error}",
-                    {"operation": args[0] if args else "unknown", "workspace": str(self.workspace), "error": str(error)},
-                ) from error
-        else:
-            try:
-                return subprocess.run(["git", *args], cwd=self.workspace, capture_output=True, text=True, timeout=self.timeout, check=False)
-            except subprocess.TimeoutExpired as error:
+            if res.timed_out:
                 raise GitExecutionError(
                     f"Git command timed out after {self.timeout:g}s",
                     {"operation": args[0] if args else "unknown", "workspace": str(self.workspace), "error": "timeout"},
-                ) from error
+                )
+            return subprocess.CompletedProcess(["git", *args], res.exit_code, res.stdout, res.stderr)
+        except GitExecutionError:
+            raise
+        except Exception as error:
+            raise GitExecutionError(
+                f"Git execution failed: {error}",
+                {"operation": args[0] if args else "unknown", "workspace": str(self.workspace), "error": str(error)},
+            ) from error
 
 
 def git(workspace: Path, policy: Policy, command_str: str) -> str:

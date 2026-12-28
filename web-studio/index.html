@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ADA Developer Studio</title>
+  <link rel="stylesheet" href="/assets/tokens.css" />
+  <link rel="stylesheet" href="/assets/studio.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-chat">Skip to main conversation</a>
+
+  <header class="topbar" role="banner">
+    <div class="brand">
+      <button
+        id="btn-toggle-sidebar"
+        type="button"
+        class="btn small"
+        aria-label="Toggle workspace sidebar"
+        aria-controls="workspace-sidebar"
+        aria-expanded="false"
+      >Files</button>
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-title">ADA Studio</span>
+      <span id="workspace-badge" class="badge" title="Active workspace">workspace</span>
+      <div class="tab-group" role="tablist" aria-label="ADA product surfaces">
+        <button id="surface-dev" type="button" class="tab" role="tab" aria-selected="true" aria-controls="dev-studio-grid">Developer Studio</button>
+        <button id="surface-data" type="button" class="tab" role="tab" aria-selected="false" aria-controls="data-knowledge-view" tabindex="-1">Data &amp; Knowledge</button>
+      </div>
+    </div>
+
+    <nav class="controls" aria-label="Session and governance controls">
+      <div class="control-group">
+        <label class="sr-only" for="token-input">Studio Bearer Token</label>
+        <input
+          id="token-input"
+          class="field-input"
+          type="password"
+          placeholder="Bearer token (loopback optional)"
+          autocomplete="off"
+          aria-label="Studio Bearer Token"
+        />
+      </div>
+
+      <div class="control-group">
+        <label class="sr-only" for="session-select">Active Session</label>
+        <select id="session-select" class="field-select" aria-label="Select active session"></select>
+        <button id="btn-new-session" type="button" class="btn" aria-label="Create new session">+ New Session</button>
+      </div>
+
+      <div class="control-group">
+        <label class="sr-only" for="mode-select">Governance Mode</label>
+        <select id="mode-select" class="field-select" aria-label="Select governance mode">
+          <option value="ASK">ASK — Read-only</option>
+          <option value="ARCHITECT">ARCHITECT — Plan only</option>
+          <option value="CODE" selected>CODE — Governed execution</option>
+        </select>
+      </div>
+
+      <button
+        id="btn-theme-toggle"
+        type="button"
+        class="btn small"
+        aria-label="Switch color theme"
+        aria-pressed="false"
+      >Dark</button>
+
+      <span id="conn-status" class="status-pill disconnected" role="status" aria-live="polite">Offline</span>
+    </nav>
+  </header>
+
+  <!-- Mobile View Switcher (< 768px) -->
+  <nav class="mobile-nav" aria-label="Studio panels">
+    <button id="mob-tab-explorer" type="button" class="tab" aria-selected="false">Explorer &amp; Git</button>
+    <button id="mob-tab-chat" type="button" class="tab" aria-selected="true">Conversation</button>
+    <button id="mob-tab-code" type="button" class="tab" aria-selected="false">Code &amp; Terminal</button>
+  </nav>
+
+  <!-- Global Error Banner -->
+  <div id="global-error-banner" class="inline-alert hidden" role="alert">
+    <span id="global-error-text"></span>
+    <button id="btn-dismiss-error" type="button" class="btn small" aria-label="Dismiss error">Dismiss</button>
+  </div>
+
+  <div id="dev-studio-grid" class="studio-grid">
+    <!-- Left Sidebar: Workspace Explorer & Git -->
+    <aside id="workspace-sidebar" class="panel sidebar" aria-label="Workspace explorer and Git" data-mobile-hidden="true">
+      <div class="panel-header">
+        <div class="tab-group" role="tablist" aria-label="Workspace views">
+          <button
+            id="tab-files"
+            type="button"
+            class="tab"
+            role="tab"
+            aria-selected="true"
+            aria-controls="file-tree"
+          >Files</button>
+          <button
+            id="tab-git"
+            type="button"
+            class="tab"
+            role="tab"
+            aria-selected="false"
+            aria-controls="git-pane"
+            tabindex="-1"
+          >Git</button>
+        </div>
+        <button id="btn-refresh-ws" type="button" class="btn small" aria-label="Refresh workspace files and Git status">Refresh</button>
+      </div>
+
+      <div id="file-tree" class="scroll-area" role="tabpanel" aria-labelledby="tab-files">
+        <div class="empty-state">Loading workspace files…</div>
+      </div>
+
+      <div id="git-pane" class="scroll-area hidden" role="tabpanel" aria-labelledby="tab-git">
+        <div id="git-branch" class="git-meta">Checking Git status…</div>
+        <pre id="git-status" class="code-block" aria-label="Git status output"></pre>
+        <pre id="git-diff" class="diff-block" aria-label="Git unstaged diff"></pre>
+      </div>
+    </aside>
+
+    <!-- Center: Conversation + Plan + Approvals + Composer -->
+    <main id="main-chat" class="panel center-col" tabindex="-1" aria-label="Conversation and autonomous execution">
+      <div class="panel-header">
+        <span>Conversation &amp; Autonomous Execution</span>
+        <div class="header-actions">
+          <span id="job-pill" class="badge" role="status" aria-live="polite">Idle</span>
+          <button
+            id="btn-cancel-job"
+            type="button"
+            class="btn danger small"
+            aria-label="Cancel active job"
+            disabled
+          >Cancel Job</button>
+        </div>
+      </div>
+
+      <!-- Pending Approvals Banner -->
+      <section id="approvals-panel" class="approvals-panel hidden" role="alert" aria-label="Pending governance approvals">
+        <div class="approvals-title">Pending Governance Approvals</div>
+        <div id="approvals-list"></div>
+      </section>
+
+      <!-- Active Goal, Acceptance Criteria, Plan & Verification Panel (AD-09) -->
+      <section id="plan-panel" class="plan-panel hidden" aria-label="Goal, acceptance criteria, and execution plan">
+        <div class="plan-header">
+          <strong>Goal &amp; Verification Contract</strong>
+          <div class="header-actions">
+            <span id="goal-status-badge" class="badge" role="status">PENDING</span>
+            <span id="goal-action-badge" class="badge hidden"></span>
+            <span id="plan-state-badge" class="badge">DRAFT</span>
+          </div>
+        </div>
+        <div id="plan-goal" class="plan-goal"></div>
+        <div id="goal-recommendation-banner" class="goal-rec-banner hidden" role="alert"></div>
+        <div id="goal-criteria-section" class="goal-subsection hidden">
+          <div class="goal-subtitle">Acceptance Criteria</div>
+          <ul id="goal-criteria-list" class="goal-criteria-list"></ul>
+        </div>
+        <div class="goal-subsection">
+          <div class="goal-subtitle">Linked Plan Steps</div>
+          <ul id="plan-steps" class="plan-steps"></ul>
+        </div>
+        <div id="goal-verifications-section" class="goal-subsection hidden">
+          <div class="goal-subtitle">Verifications &amp; Evidence</div>
+          <ul id="goal-verifications-list" class="goal-verifications-list"></ul>
+        </div>
+      </section>
+
+      <!-- Messages -->
+      <div id="chat-messages" class="scroll-area chat-messages" role="log" aria-live="polite" aria-relevant="additions text">
+        <div class="empty-state">Start a conversation with ADA. Choose ASK for read-only analysis, ARCHITECT for planning, or CODE for governed edits.</div>
+      </div>
+
+      <!-- Prompt Composer -->
+      <form id="prompt-form" class="composer" aria-label="Send message to ADA">
+        <label class="sr-only" for="prompt-input">Message prompt</label>
+        <textarea
+          id="prompt-input"
+          class="field-textarea"
+          rows="3"
+          placeholder="Ask ADA to inspect code, propose a plan, or implement a change… (Ctrl+Enter to send)"
+        ></textarea>
+        <div class="composer-actions">
+          <span class="hint">100% Local · Governed by PolicyEngine &amp; VerificationEngine</span>
+          <button id="btn-send" type="submit" class="btn primary" aria-label="Send prompt">Send Prompt</button>
+        </div>
+      </form>
+    </main>
+
+    <!-- Right: Code Viewer & Governed Terminal Console -->
+    <section id="code-terminal-panel" class="panel right-col" aria-label="Code viewer and governed terminal" data-mobile-hidden="true">
+      <div class="viewer-section">
+        <div class="panel-header">
+          <span id="viewer-filename">Code Viewer (Read-Only)</span>
+          <span id="viewer-meta" class="muted">No file selected</span>
+        </div>
+        <pre id="file-viewer" class="scroll-area code-viewer" tabindex="0" aria-label="Selected file contents">Select a file from the workspace explorer to inspect its contents.</pre>
+      </div>
+
+      <div class="console-section">
+        <div class="panel-header">
+          <span>Governed Terminal &amp; Event Console</span>
+          <button id="btn-clear-console" type="button" class="btn small" aria-label="Clear terminal console output">Clear</button>
+        </div>
+        <div id="terminal-console" class="scroll-area terminal-console" role="log" aria-live="polite" aria-label="Governed execution log">
+          <div class="term-line info">Ready. Execution events, tool calls, and verification outcomes will appear here.</div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Data & Knowledge AI Surface (Phase 4.4 — 100% Local, AD-08 Design System) -->
+  <section id="data-knowledge-view" class="dk-grid hidden" aria-label="Data and Knowledge AI workspace">
+    <!-- Left: Documents & Datasets Catalog -->
+    <aside class="panel" aria-label="Document corpus and dataset catalog">
+      <div class="panel-header">
+        <span>Documents &amp; Datasets</span>
+        <button id="btn-dk-refresh" type="button" class="btn small" aria-label="Refresh documents and datasets">Refresh</button>
+      </div>
+      <div class="scroll-area dk-stack">
+        <form id="dk-ingest-form" class="dk-card" aria-label="Ingest workspace document">
+          <div class="goal-subtitle">Ingest Document (TXT, MD, HTML, PDF, DOCX, CSV, XLSX, Parquet)</div>
+          <label class="sr-only" for="dk-ingest-path">Document workspace path</label>
+          <input id="dk-ingest-path" class="field-input" type="text" placeholder="e.g. docs/spec.pdf or notes.md" />
+          <button id="btn-dk-ingest" type="submit" class="btn primary small">Ingest Document</button>
+        </form>
+        <div class="dk-card">
+          <div class="goal-subtitle">Indexed Documents</div>
+          <ul id="dk-docs-list" class="dk-list" aria-label="Indexed documents list">
+            <li class="muted">No documents ingested yet.</li>
+          </ul>
+        </div>
+
+        <form id="dk-dataset-form" class="dk-card" aria-label="Register tabular dataset">
+          <div class="goal-subtitle">Register Dataset (CSV, XLSX, Parquet, JSON)</div>
+          <label class="sr-only" for="dk-dataset-path">Dataset workspace path</label>
+          <input id="dk-dataset-path" class="field-input" type="text" placeholder="e.g. data/sales.csv" />
+          <label class="sr-only" for="dk-dataset-name">Optional table name</label>
+          <input id="dk-dataset-name" class="field-input" type="text" placeholder="Optional table name" />
+          <button id="btn-dk-register-ds" type="submit" class="btn primary small">Register Dataset</button>
+        </form>
+        <div class="dk-card">
+          <div class="goal-subtitle">Governed Dataset Catalog</div>
+          <ul id="dk-datasets-list" class="dk-list" aria-label="Registered datasets list">
+            <li class="muted">No datasets registered yet.</li>
+          </ul>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center: Cited Knowledge Search & Governed SQL -->
+    <section class="panel" aria-label="Cited knowledge search and governed SQL analytics">
+      <div class="panel-header">
+        <span>Cited Search (RAG) &amp; Governed DuckDB SQL</span>
+        <span id="dk-search-mode" class="badge">BM25 / Local</span>
+      </div>
+      <div class="scroll-area dk-stack">
+        <form id="dk-search-form" class="dk-card" aria-label="Search local knowledge base">
+          <div class="goal-subtitle">Search Documents with Verifiable Citations</div>
+          <label class="sr-only" for="dk-search-input">Knowledge search query</label>
+          <input id="dk-search-input" class="field-input" type="text" placeholder="Ask a question or search indexed documents…" />
+          <button id="btn-dk-search" type="submit" class="btn primary small">Search Knowledge</button>
+        </form>
+
+        <div id="dk-rag-output" class="dk-card" role="region" aria-live="polite" aria-label="Cited search results">
+          <div class="plan-header">
+            <span class="goal-subtitle">Cited Evidence</span>
+            <span id="dk-citations-badge" class="badge hidden">Verified</span>
+          </div>
+          <div id="dk-rag-answer" class="dk-answer muted">Run a knowledge search to inspect grounded excerpts and citations.</div>
+          <ul id="dk-citations-list" class="dk-list"></ul>
+        </div>
+
+        <form id="dk-sql-form" class="dk-card" aria-label="Run read-only DuckDB SQL query">
+          <div class="goal-subtitle">Read-Only DuckDB SQL (Cataloged Datasets Only)</div>
+          <label class="sr-only" for="dk-sql-input">SQL SELECT query</label>
+          <textarea id="dk-sql-input" class="field-textarea" rows="4" placeholder="SELECT * FROM sales LIMIT 20"></textarea>
+          <div class="composer-actions">
+            <div class="control-group">
+              <label class="sr-only" for="dk-chart-type">Chart type</label>
+              <select id="dk-chart-type" class="field-select" aria-label="Select chart visualization">
+                <option value="">Table only</option>
+                <option value="bar" selected>Bar Chart (SVG)</option>
+                <option value="line">Line Chart (SVG)</option>
+                <option value="kpi">KPI Card (SVG)</option>
+              </select>
+            </div>
+            <button id="btn-dk-run-sql" type="submit" class="btn primary small">Run Read-Only SQL</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- Right: Data Table, Local SVG Chart & Dataset Profile -->
+    <section class="panel" aria-label="Analytics results, chart, and dataset profile">
+      <div class="panel-header">
+        <span>Results, Visualization &amp; Profile</span>
+        <span id="dk-query-meta" class="muted">Idle</span>
+      </div>
+      <div class="scroll-area dk-stack">
+        <div class="dk-card">
+          <div class="goal-subtitle">Local Chart Visualization (SVG, Zero CDN)</div>
+          <div id="dk-chart-container" class="dk-chart-box" role="region" aria-label="Generated SVG chart">
+            <div class="empty-state">Execute a SQL query with a chart type to render a local SVG chart.</div>
+          </div>
+        </div>
+        <div class="dk-card">
+          <div class="goal-subtitle">Tabular Result</div>
+          <div id="dk-table-container" class="dk-table-wrap">
+            <div class="empty-state">No query executed yet.</div>
+          </div>
+        </div>
+        <div class="dk-card">
+          <div class="goal-subtitle">Dataset Profile</div>
+          <pre id="dk-profile-view" class="code-block">Select a dataset to inspect its schema and column statistics.</pre>
+        </div>
+      </div>
+    </section>
+  </section>
+
+  <!-- Toast Notifications -->
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="/assets/studio.js" defer></script>
+</body>
+</html>

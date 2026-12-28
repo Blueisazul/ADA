@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 
-from ada.models.base import ModelResponse, ToolCall
+from ada.models.base import ModelResponse, StreamChunk, ToolCall
 from ada.models.capabilities import ModelCapabilities
 from ada.models.exceptions import (
     ModelAuthenticationError,
@@ -104,6 +104,113 @@ class OpenAICompatibleProvider:
             usage=usage,
             raw=response,
         )
+
+    def complete_stream(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        response_format: dict[str, Any] | None = None,
+    ) -> Iterator[StreamChunk]:
+        """
+        Streaming completion over OpenAI-compatible SSE endpoints (including Ollama /v1).
+        Yields incremental StreamChunk objects and finishes with done=True carrying
+        the assembled ModelResponse.
+        """
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+        }
+        if tools:
+            kwargs["tools"] = _format_tools_for_openai(tools)
+            kwargs["tool_choice"] = "auto"
+        if response_format:
+            kwargs["response_format"] = response_format
+
+        try:
+            stream = self.client.chat.completions.create(**kwargs)
+        except APITimeoutError as error:
+            raise ProviderTimeoutError(f"Model provider timed out after {self.timeout}s: {error}") from error
+        except APIConnectionError as error:
+            raise ProviderConnectionError(f"Could not connect to model provider at {self.base_url or 'endpoint'}: {error}") from error
+        except APIStatusError as error:
+            if error.status_code in (401, 403):
+                raise ModelAuthenticationError(f"Provider authentication failed (HTTP {error.status_code}): {error}") from error
+            if error.status_code == 400 and "context" in str(error).lower():
+                raise ModelContextExceededError(f"Context limit exceeded for model '{self.model}': {error}") from error
+            raise ProviderConnectionError(f"Model provider returned HTTP {error.status_code}: {error}") from error
+
+        text_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_accum: dict[int, dict[str, str]] = {}
+        finish_reason: Optional[str] = None
+        usage: Optional[dict[str, int]] = None
+
+        for event in stream:
+            if getattr(event, "usage", None):
+                ev_usage = event.usage
+                usage = {
+                    k: v
+                    for k, v in {
+                        "input_tokens": getattr(ev_usage, "prompt_tokens", None),
+                        "output_tokens": getattr(ev_usage, "completion_tokens", None),
+                        "total_tokens": getattr(ev_usage, "total_tokens", None),
+                    }.items()
+                    if v is not None
+                }
+            choices = getattr(event, "choices", None) or []
+            if not choices:
+                continue
+            choice = choices[0]
+            if getattr(choice, "finish_reason", None):
+                finish_reason = choice.finish_reason
+            delta = getattr(choice, "delta", None)
+            if delta is None:
+                continue
+
+            content_delta = getattr(delta, "content", None) or ""
+            reasoning_delta = getattr(delta, "reasoning_content", None) or ""
+            if content_delta:
+                text_parts.append(content_delta)
+            if reasoning_delta:
+                reasoning_parts.append(reasoning_delta)
+
+            for tc in getattr(delta, "tool_calls", None) or []:
+                idx = getattr(tc, "index", 0)
+                entry = tool_accum.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                if getattr(tc, "id", None):
+                    entry["id"] = tc.id
+                fn = getattr(tc, "function", None)
+                if fn is not None:
+                    if getattr(fn, "name", None):
+                        entry["name"] += fn.name
+                    if getattr(fn, "arguments", None):
+                        entry["arguments"] += fn.arguments
+
+            if content_delta or reasoning_delta:
+                yield StreamChunk(
+                    text_delta=content_delta,
+                    reasoning_delta=reasoning_delta,
+                    done=False,
+                )
+
+        calls = tuple(
+            ToolCall(
+                id=entry["id"] or f"call_{idx}",
+                name=entry["name"],
+                arguments=_parse_arguments(entry["arguments"]),
+            )
+            for idx, entry in sorted(tool_accum.items())
+            if entry["name"]
+        )
+        final_response = ModelResponse(
+            text="".join(text_parts),
+            reasoning="".join(reasoning_parts) or None,
+            tool_calls=calls,
+            finish_reason=finish_reason,
+            usage=usage,
+        )
+        yield StreamChunk(done=True, response=final_response)
 
     def generate(self, prompt: str) -> str:
         """Legacy text-only convenience method."""

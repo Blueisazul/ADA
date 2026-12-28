@@ -5,7 +5,9 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import urlparse
+from urllib.error import URLError
+from urllib.parse import urlencode, urlparse
+from urllib.request import Request, urlopen
 
 from ada.security.network_policy import NetworkPolicy
 
@@ -61,6 +63,71 @@ class MockSearchProvider:
 
     def search(self, query: str, max_results: int) -> list[dict[str, object]]:
         return self.entries[:max_results]
+
+
+@dataclass
+class DisabledSearchProvider:
+    """Explicit offline/disabled search provider when no local SearXNG instance is configured."""
+    name: str = "disabled-offline"
+
+    def search(self, query: str, max_results: int) -> list[dict[str, object]]:
+        return []
+
+
+@dataclass
+class SearXNGSearchProvider:
+    """
+    Optional self-hosted OSS SearXNG JSON search provider (AGPL-3.0 accessed strictly over HTTP JSON).
+    Requires no API keys and uses only Python stdlib urllib.
+    Validates base_url scheme to http/https; returned result URLs are still validated
+    by NetworkPolicy inside normalize_search_results().
+    """
+    base_url: str
+    timeout_seconds: float = 8.0
+    max_response_bytes: int = 1_000_000
+    name: str = "searxng"
+
+    def __post_init__(self) -> None:
+        parsed = urlparse((self.base_url or "").strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Invalid SearXNG base_url: '{self.base_url}'. Must be http(s)://host[:port].")
+        self.base_url = self.base_url.strip().rstrip("/")
+
+    def search(self, query: str, max_results: int) -> list[dict[str, object]]:
+        params = urlencode({"q": query, "format": "json", "language": "auto"})
+        endpoint = f"{self.base_url}/search?{params}"
+        req = Request(
+            endpoint,
+            headers={"Accept": "application/json", "User-Agent": "ADA-Developer-Studio/0.4"},
+            method="GET",
+        )
+        try:
+            with urlopen(req, timeout=self.timeout_seconds) as resp:
+                raw = resp.read(self.max_response_bytes + 1)
+                if len(raw) > self.max_response_bytes:
+                    raise SearchProviderError("SearXNG response exceeded max_response_bytes")
+                payload = json.loads(raw.decode("utf-8", errors="replace"))
+        except SearchProviderError:
+            raise
+        except (URLError, TimeoutError, OSError) as error:
+            raise SearchProviderError(f"SearXNG endpoint unreachable at {self.base_url}: {error}") from error
+        except json.JSONDecodeError as error:
+            raise SearchProviderError("SearXNG returned invalid JSON") from error
+
+        raw_results = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(raw_results, list):
+            return []
+
+        entries: list[dict[str, object]] = []
+        for item in raw_results[:max_results]:
+            if not isinstance(item, dict):
+                continue
+            title = item.get("title") or ""
+            url = item.get("url") or ""
+            snippet = item.get("content") or item.get("snippet") or ""
+            if isinstance(title, str) and isinstance(url, str):
+                entries.append({"title": title, "url": url, "snippet": str(snippet)})
+        return entries
 
 
 @dataclass

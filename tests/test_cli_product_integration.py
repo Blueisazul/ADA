@@ -134,9 +134,14 @@ class TestProductIntegration(unittest.TestCase):
         ctx = extract_conversation_context(state)
         self.assertIn("Sant1", ctx)
 
+        from ada.verification.engine import VerificationSpec, FileExistsCheck
         # Turn 2: Planned Task
         task_prompt = "Corregir el bug en calculator.py"
-        res = orchestrator.run_planned_task(task_prompt, state=state)
+        res = orchestrator.run_planned_task(
+            task_prompt,
+            state=state,
+            verification_specs={"step_1": VerificationSpec([FileExistsCheck("calculator.py")])},
+        )
         self.assertTrue(res.success)
 
         # Verify messages from both Turn 1 and Turn 2 steps are preserved
@@ -151,8 +156,13 @@ class TestProductIntegration(unittest.TestCase):
         loop.model = mock_model
         orchestrator.planner.llm_client.provider = mock_model
 
+        from ada.verification.engine import VerificationSpec, FileExistsCheck
         state = AgentState()
-        result = orchestrator.run_planned_task("Arreglar calculator.py y ejecutar tests", state=state)
+        result = orchestrator.run_planned_task(
+            "Arreglar calculator.py y ejecutar tests",
+            state=state,
+            verification_specs={"step_1": VerificationSpec([FileExistsCheck("calculator.py")])},
+        )
 
         self.assertIsInstance(result, OrchestratorResult)
         self.assertTrue(result.success)

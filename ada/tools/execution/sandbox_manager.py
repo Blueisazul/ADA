@@ -31,6 +31,12 @@ logger = logging.getLogger(__name__)
 
 from ada.tools.execution.types import ExecutionMode
 from ada.tools.execution.sandbox import IsolationProfile
+from ada.tools.execution.substrate import (
+    ExecutionSubstrate,
+    LinuxSandboxSubstrate,
+    WindowsSandboxSubstrate,
+    select_substrate,
+)
 
 
 @dataclass(frozen=True)
@@ -101,92 +107,26 @@ class ExecutionSpec:
 
 class SandboxManager:
     """
-    High-level manager coordinating AppContainerSandbox, ACL grants, and Win32JobManager.
-    Implements the ExecutionSubstrate protocol for physical OS process execution.
+    High-level multiplatform manager coordinating ExecutionSubstrate backends:
+    - Windows: AppContainerSandbox + ACL grants + Win32JobManager.
+    - Linux: bubblewrap (bwrap) namespace isolation (SANDBOXED, fail-closed)
+      or POSIX process-group + resource limits (HOST_CONTAINED).
     """
 
-    def __init__(self, default_workspace: Path | None = None) -> None:
+    def __init__(
+        self,
+        default_workspace: Path | None = None,
+        substrate: ExecutionSubstrate | None = None,
+    ) -> None:
         self._default_workspace = Path(default_workspace).resolve() if default_workspace else None
+        self._substrate = substrate
 
     def execute(self, spec: ExecutionSpec, cancellation_signal: Any = None) -> JobExecutionResult:
         """
-        Executes an external process under combined AppContainer and Job Object confinement on Windows.
-        Maintains strict fail-closed guarantees across all stages.
-
-        Substrate Security Contract:
-        - SANDBOXED mode physically applies AppContainer profile (including OS network capability revocation).
-        - HOST_CONTAINED mode physically applies Win32 Job Object limits (memory, process count, timeout).
-          NetworkMode.DENY is NOT physically enforced at the OS level by the HOST_CONTAINED substrate.
+        Executes an external process under the platform's fail-closed ExecutionSubstrate.
         """
-        if sys.platform != "win32":
-            raise NotImplementedError("SandboxManager OS-level isolation is Windows-specific")
-
-        canc_sig = cancellation_signal if cancellation_signal is not None else spec.cancellation_signal
-
-        # 1. Construct IsolationProfile (SandboxPolicy)
-        profile = IsolationProfile(
-            execution_mode=spec.execution_mode,
-            network_mode=spec.network_mode,
-            workspace_root=spec.cwd,
-        )
-
-        # 2. Setup JobLimits
-        limits = JobLimits(
-            kill_on_close=True,
-            max_processes=spec.max_processes,
-            max_memory_bytes=spec.max_memory_bytes,
-        )
-
-        # 3. Setup AppContainerSandbox
-        sandbox = AppContainerSandbox(policy=profile) if profile.enabled else None
-        ace_granted = False
-        sid_str = None
-
-        try:
-            if sandbox:
-                sandbox.prepare()
-                sid_str = sandbox.sid_string
-                # Grant temporary ACE on workspace for AppContainer SID
-                if sid_str and spec.cwd.exists() and spec.cwd.is_dir():
-                    res_grant = subprocess.run(
-                        ["icacls", str(spec.cwd), "/grant", f"*{sid_str}:(OI)(CI)(F)"],
-                        capture_output=True,
-                        text=True,
-                    )
-                    if res_grant.returncode == 0:
-                        ace_granted = True
-                    else:
-                        logger.warning("icacls grant returned non-zero exit code: %s", res_grant.stderr)
-
-            # 4. Execute inside Job Object
-            with Win32JobManager(limits=limits) as job:
-                return job.execute_process(
-                    executable=spec.executable,
-                    arguments=list(spec.arguments),
-                    cwd=spec.cwd,
-                    env=spec.env,
-                    timeout_seconds=spec.timeout_seconds,
-                    max_output_chars=spec.max_output_chars,
-                    sandbox=sandbox,
-                    cancellation_signal=canc_sig,
-                )
-
-        finally:
-            if ace_granted and sid_str and spec.cwd.exists():
-                try:
-                    subprocess.run(
-                        ["icacls", str(spec.cwd), "/remove", f"*{sid_str}"],
-                        capture_output=True,
-                        text=True,
-                    )
-                except Exception as e:
-                    logger.warning("Failed to remove ACE for %s: %s", sid_str, e)
-
-            if sandbox:
-                try:
-                    sandbox.cleanup()
-                except Exception as e:
-                    logger.warning("Failed cleaning up sandbox: %s", e)
+        active_substrate = self._substrate if self._substrate is not None else select_substrate()
+        return active_substrate.execute(spec, cancellation_signal=cancellation_signal)
 
     @classmethod
     def run_command(

@@ -1,3 +1,4 @@
+# DEPRECATED (ADA 0.2/0.3 legacy service stack): retained until Phase 2 HTTP/WS API replaces it.
 """
 ADA Service Package (Phase 12.1 / 12.2 / 12.6)
 Exports Service Contract, Events, EventStore, Registry, Runtime, ADAService, and CancellationSignal.

@@ -1,3 +1,4 @@
+# DEPRECATED (ADA 0.3 legacy AgentReasoner loop): canonical loop is `ada.agent.loop.AgentLoop`.
 # type: ignore
 """
 ADA 0.3 Agent Loop Engine (Phase 19 & 20).

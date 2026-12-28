@@ -1,4 +1,6 @@
 """
+[DEPRECATED — Legacy ADA 0.2/0.3 Service CLI]
+Retained temporarily for legacy service consumers; canonical ADA 0.4 CLI is `ada.cli.host_cli` (`ada.cli:main`).
 ADA vNext — Developer CLI Interface
 Command-line interface for submitting objectives, querying status, streaming events, getting results and requesting process cancellation.
 """

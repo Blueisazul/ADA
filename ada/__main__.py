@@ -1,8 +1,8 @@
 """
-ADA 0.2.0 Main Entrypoint
+ADA 0.4 Canonical Module Entrypoint (`python -m ada`).
 """
 import sys
-from ada.cli.main import main
+from ada.cli import main
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -1,3 +1,4 @@
+# DEPRECATED (ADA 0.3 legacy QwenAgentReasoner): retained for legacy tests until retirement.
 # type: ignore
 """
 ADA 0.3 Qwen Agent Reasoner (Phase 20).

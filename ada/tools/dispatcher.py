@@ -192,7 +192,6 @@ class ToolDispatcher:
                     decision.verdict == PolicyVerdict.ALLOW
                     and definition is not None
                     and definition.approval == ToolApprovalRequirement.ALWAYS
-                    and not getattr(self.policy, "auto_approve", False)
                 )
             )
             if needs_explicit_approval:

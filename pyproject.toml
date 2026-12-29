@@ -31,6 +31,10 @@ data = [
   "pyarrow>=16.0.0",
   "numpy>=1.26.0",
 ]
+ocr = [
+  "pillow>=10.0.0",
+  "pypdfium2>=4.0.0",
+]
 
 [project.scripts]
 ada = "ada.cli:main"

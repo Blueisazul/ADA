@@ -58,4 +58,5 @@ jobs:
                  tests/test_knowledge_ocr.py \
                  tests/test_memory_provider_contracts.py \
                  tests/test_mcp_tool_bridge_governance.py \
-                 tests/test_evocara_memory_provider.py -q
+                 tests/test_evocara_memory_provider.py \
+                 tests/test_ad23_consolidation_and_studio26.py -q

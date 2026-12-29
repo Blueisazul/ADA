@@ -186,7 +186,16 @@ class ToolDispatcher:
                     )
                 raise PermissionError(err_msg)
 
-            if decision.verdict == PolicyVerdict.ASK_APPROVAL:
+            needs_explicit_approval = (
+                decision.verdict == PolicyVerdict.ASK_APPROVAL
+                or (
+                    decision.verdict == PolicyVerdict.ALLOW
+                    and definition is not None
+                    and definition.approval == ToolApprovalRequirement.ALWAYS
+                    and not getattr(self.policy, "auto_approve", False)
+                )
+            )
+            if needs_explicit_approval:
                 approved_by_host = self.approvals.request(
                     name,
                     arguments if isinstance(arguments, dict) else {},

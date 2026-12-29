@@ -45,6 +45,29 @@ TOOL_CAPABILITY_MAP: Dict[str, Capability] = {
 }
 
 
+# Dynamic governed tool capabilities (e.g., explicitly allowlisted MCP tools).
+# Never overrides static built-in entries in TOOL_CAPABILITY_MAP.
+_DYNAMIC_TOOL_CAPABILITIES: Dict[str, Capability] = {}
+
+
+def register_tool_capability(tool_name: str, capability: Capability) -> None:
+    """Explicitly registers a governed capability for an external/MCP tool (fail-closed)."""
+    if not isinstance(capability, Capability):
+        raise TypeError(f"capability must be a Capability enum, got {type(capability).__name__}")
+    clean_name = str(tool_name or "").strip().lower()
+    if not clean_name:
+        raise ValueError("tool_name must be a non-empty string.")
+    if clean_name in TOOL_CAPABILITY_MAP:
+        raise ValueError(f"Cannot override built-in capability mapping for '{clean_name}'.")
+    _DYNAMIC_TOOL_CAPABILITIES[clean_name] = capability
+
+
+def unregister_tool_capability(tool_name: str) -> None:
+    """Removes a dynamically registered external/MCP tool capability."""
+    clean_name = str(tool_name or "").strip().lower()
+    _DYNAMIC_TOOL_CAPABILITIES.pop(clean_name, None)
+
+
 def get_tool_capability(tool_name: str, arguments: Optional[Dict] = None) -> Optional[Capability]:
     clean_name = str(tool_name).strip().lower()
     if clean_name == "git" and arguments and isinstance(arguments, dict):
@@ -52,7 +75,9 @@ def get_tool_capability(tool_name: str, arguments: Optional[Dict] = None) -> Opt
         if op in {"create_branch", "stage", "commit", "checkout"}:
             return Capability.GIT_MUTATE
         return Capability.GIT_READ
-    return TOOL_CAPABILITY_MAP.get(clean_name)
+    if clean_name in TOOL_CAPABILITY_MAP:
+        return TOOL_CAPABILITY_MAP[clean_name]
+    return _DYNAMIC_TOOL_CAPABILITIES.get(clean_name)
 
 
 @dataclass(frozen=True)

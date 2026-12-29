@@ -6,7 +6,7 @@ Pure dataclasses with deterministic JSON serialization.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -14,6 +14,7 @@ class ExtractedPage:
     page_number: int
     text: str
     section_title: str = ""
+    regions: Tuple[Dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -78,12 +79,13 @@ class Citation:
     chunk_id: str
     score: float
     excerpt: str
+    regions: Tuple[Dict[str, Any], ...] = ()
 
     def format_ref(self) -> str:
         return f"[{self.doc_id}:p{self.page_number}#{self.chunk_id}]"
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "ref": self.format_ref(),
             "doc_id": self.doc_id,
             "source_path": self.source_path,
@@ -92,6 +94,9 @@ class Citation:
             "score": round(float(self.score), 6),
             "excerpt": self.excerpt,
         }
+        if self.regions:
+            payload["regions"] = list(self.regions)
+        return payload
 
 
 @dataclass(frozen=True)

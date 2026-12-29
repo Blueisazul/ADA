@@ -9,9 +9,17 @@ from __future__ import annotations
 
 import csv
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ada.knowledge.models import ExtractedPage
+from ada.knowledge.ocr import (
+    IMAGE_MIME_TYPES,
+    OCRConfig,
+    OCREngine,
+    OCRLimitExceededError,
+    OCRUnavailableError,
+    SUPPORTED_IMAGE_EXTENSIONS,
+)
 
 SUPPORTED_DOCUMENT_EXTENSIONS = frozenset({
     ".txt",
@@ -24,7 +32,7 @@ SUPPORTED_DOCUMENT_EXTENSIONS = frozenset({
     ".csv",
     ".xlsx",
     ".parquet",
-})
+}) | SUPPORTED_IMAGE_EXTENSIONS
 
 DEFAULT_MAX_PDF_PAGES = 500
 DEFAULT_MAX_TABULAR_TEXT_ROWS = 2000
@@ -34,6 +42,9 @@ def extract_document(
     path: Path,
     *,
     max_pdf_pages: int = DEFAULT_MAX_PDF_PAGES,
+    ocr_engine: Optional[OCREngine] = None,
+    ocr_config: Optional[OCRConfig] = None,
+    cancellation_signal: Any = None,
 ) -> Tuple[str, str, List[ExtractedPage], Dict[str, Any]]:
     """
     Extracts normalized text pages and metadata from a supported file.
@@ -48,7 +59,21 @@ def extract_document(
     if ext in (".html", ".htm"):
         return _extract_html(path)
     if ext == ".pdf":
-        return _extract_pdf(path, max_pages=max_pdf_pages)
+        return _extract_pdf(
+            path,
+            max_pages=max_pdf_pages,
+            ocr_engine=ocr_engine,
+            ocr_config=ocr_config,
+            cancellation_signal=cancellation_signal,
+        )
+    if ext in SUPPORTED_IMAGE_EXTENSIONS:
+        return _extract_image(
+            path,
+            ext,
+            ocr_engine=ocr_engine,
+            ocr_config=ocr_config,
+            cancellation_signal=cancellation_signal,
+        )
     if ext == ".docx":
         return _extract_docx(path)
     if ext == ".csv":
@@ -89,7 +114,84 @@ def _extract_html(path: Path) -> Tuple[str, str, List[ExtractedPage], Dict[str, 
     return "text/html", title, [ExtractedPage(page_number=1, text=text, section_title=title)], {"format": "html"}
 
 
-def _extract_pdf(path: Path, *, max_pages: int) -> Tuple[str, str, List[ExtractedPage], Dict[str, Any]]:
+def _extract_image(
+    path: Path,
+    ext: str,
+    *,
+    ocr_engine: Optional[OCREngine] = None,
+    ocr_config: Optional[OCRConfig] = None,
+    cancellation_signal: Any = None,
+) -> Tuple[str, str, List[ExtractedPage], Dict[str, Any]]:
+    mime = IMAGE_MIME_TYPES.get(ext, "application/octet-stream")
+    cfg = ocr_config or OCRConfig()
+    title = path.stem
+
+    if ocr_engine is None or not ocr_engine.is_available():
+        reason = (
+            ocr_engine.unavailable_reason()
+            if ocr_engine is not None
+            else "Optional local OCR engine is not configured."
+        )
+        return (
+            mime,
+            title,
+            [ExtractedPage(page_number=1, text="", section_title=title)],
+            {
+                "format": ext.lstrip("."),
+                "ocr_applied": False,
+                "ocr_deferred": True,
+                "ocr_degraded_reason": reason,
+            },
+        )
+
+    try:
+        res = ocr_engine.extract_image(
+            path,
+            config=cfg,
+            page_number=1,
+            cancellation_signal=cancellation_signal,
+        )
+    except OCRUnavailableError as exc:
+        return (
+            mime,
+            title,
+            [ExtractedPage(page_number=1, text="", section_title=title)],
+            {
+                "format": ext.lstrip("."),
+                "ocr_applied": False,
+                "ocr_deferred": True,
+                "ocr_degraded_reason": str(exc),
+            },
+        )
+
+    region_dicts = tuple(r.to_dict() for r in res.regions)
+    meta: Dict[str, Any] = {
+        "format": ext.lstrip("."),
+        "ocr_applied": True,
+        "ocr_engine": res.engine_name,
+        "ocr_language": res.language,
+        "ocr_pages": [1],
+        "ocr_duration_ms": res.duration_ms,
+        "ocr_region_count": len(region_dicts),
+    }
+    if region_dicts:
+        meta["ocr_regions_by_page"] = {"1": list(region_dicts)}
+    return (
+        mime,
+        title,
+        [ExtractedPage(page_number=1, text=res.text, section_title=title, regions=region_dicts)],
+        meta,
+    )
+
+
+def _extract_pdf(
+    path: Path,
+    *,
+    max_pages: int,
+    ocr_engine: Optional[OCREngine] = None,
+    ocr_config: Optional[OCRConfig] = None,
+    cancellation_signal: Any = None,
+) -> Tuple[str, str, List[ExtractedPage], Dict[str, Any]]:
     try:
         from pypdf import PdfReader
     except ImportError as err:
@@ -108,20 +210,63 @@ def _extract_pdf(path: Path, *, max_pages: int) -> Tuple[str, str, List[Extracte
         meta_title = str(reader.metadata.title).strip()
     title = meta_title or path.stem
 
+    cfg = ocr_config or OCRConfig()
     pages: List[ExtractedPage] = []
     empty_pages = 0
+    ocr_pages: List[int] = []
+    ocr_regions_by_page: Dict[str, List[Dict[str, Any]]] = {}
+    ocr_degraded_reason: Optional[str] = None
+    ocr_engine_name: Optional[str] = None
+
     for idx, page in enumerate(reader.pages, start=1):
         txt = (page.extract_text() or "").replace("\r\n", "\n").strip()
-        if len(txt) < 10:
-            empty_pages += 1
-        pages.append(ExtractedPage(page_number=idx, text=txt, section_title=f"Page {idx}"))
+        regions: Tuple[Dict[str, Any], ...] = ()
 
-    return (
-        "application/pdf",
-        title,
-        pages,
-        {"format": "pdf", "total_pages": total_pages, "low_text_pages": empty_pages, "ocr_deferred": empty_pages > 0},
-    )
+        if len(txt) < cfg.min_native_chars:
+            empty_pages += 1
+            if ocr_engine is not None and ocr_engine.is_available():
+                if len(ocr_pages) >= cfg.max_pages:
+                    raise OCRLimitExceededError(
+                        f"Scanned PDF exceeds OCR max_pages limit ({cfg.max_pages})."
+                    )
+                try:
+                    ocr_res = ocr_engine.extract_pdf_page(
+                        path,
+                        idx,
+                        config=cfg,
+                        cancellation_signal=cancellation_signal,
+                    )
+                    if ocr_res.text:
+                        txt = ocr_res.text
+                    regions = tuple(r.to_dict() for r in ocr_res.regions)
+                    ocr_pages.append(idx)
+                    ocr_engine_name = ocr_res.engine_name
+                    if regions:
+                        ocr_regions_by_page[str(idx)] = list(regions)
+                except OCRUnavailableError as exc:
+                    ocr_degraded_reason = str(exc)
+            elif ocr_engine is not None and ocr_degraded_reason is None:
+                ocr_degraded_reason = ocr_engine.unavailable_reason()
+
+        pages.append(ExtractedPage(page_number=idx, text=txt, section_title=f"Page {idx}", regions=regions))
+
+    meta: Dict[str, Any] = {
+        "format": "pdf",
+        "total_pages": total_pages,
+        "low_text_pages": empty_pages,
+        "ocr_applied": len(ocr_pages) > 0,
+        "ocr_deferred": empty_pages > len(ocr_pages),
+    }
+    if ocr_pages:
+        meta["ocr_pages"] = ocr_pages
+        meta["ocr_engine"] = ocr_engine_name or (ocr_engine.name if ocr_engine else "")
+        meta["ocr_language"] = cfg.language
+    if ocr_regions_by_page:
+        meta["ocr_regions_by_page"] = ocr_regions_by_page
+    if ocr_degraded_reason:
+        meta["ocr_degraded_reason"] = ocr_degraded_reason
+
+    return ("application/pdf", title, pages, meta)
 
 
 def _extract_docx(path: Path) -> Tuple[str, str, List[ExtractedPage], Dict[str, Any]]:

@@ -20,6 +20,7 @@ from ada.knowledge.embeddings import (
 )
 from ada.knowledge.extractors import extract_document
 from ada.knowledge.models import Citation, DocumentRecord, SearchHit
+from ada.knowledge.ocr import OCRConfig, OCREngine
 from ada.knowledge.security import validate_knowledge_path
 from ada.knowledge.store import KnowledgeStore
 
@@ -47,11 +48,15 @@ class KnowledgeService:
         use_ollama_if_available: bool = True,
         chunk_size: int = 1000,
         chunk_overlap: int = 150,
+        ocr_engine: Optional[OCREngine] = None,
+        ocr_config: Optional[OCRConfig] = None,
     ) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         self.store = KnowledgeStore(db_path or (self.workspace_root / ".ada" / "knowledge" / "knowledge.sqlite3"))
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
+        self.ocr_engine = ocr_engine
+        self.ocr_config = ocr_config
         if embedding_provider is not None:
             self.embedding_provider: Optional[EmbeddingProvider] = embedding_provider
         elif use_ollama_if_available:
@@ -75,6 +80,7 @@ class KnowledgeService:
         *,
         tags: Optional[List[str]] = None,
         force: bool = False,
+        cancellation_signal: Any = None,
     ) -> Tuple[DocumentRecord, bool]:
         """
         Ingests a workspace file idempotently.
@@ -88,7 +94,12 @@ class KnowledgeService:
         if existing is not None and existing.sha256 == file_sha and not force:
             return existing, True
 
-        mime_type, title, pages, meta = extract_document(resolved)
+        mime_type, title, pages, meta = extract_document(
+            resolved,
+            ocr_engine=self.ocr_engine,
+            ocr_config=self.ocr_config,
+            cancellation_signal=cancellation_signal,
+        )
         if tags:
             meta["tags"] = sorted({str(t).strip() for t in tags if str(t).strip()})
 
@@ -202,9 +213,20 @@ class KnowledgeService:
         combined.sort(key=lambda item: (-item[1], item[0]))
 
         hits: List[SearchHit] = []
+        doc_cache: Dict[str, Optional[DocumentRecord]] = {}
         for cid, score in combined[:top_k]:
             chunk = chunk_map[cid]
             excerpt = chunk.text[:320].replace("\n", " ").strip()
+            if chunk.doc_id not in doc_cache:
+                doc_cache[chunk.doc_id] = self.store.get_document(chunk.doc_id)
+            doc_rec = doc_cache[chunk.doc_id]
+            page_regions: Tuple[Dict[str, Any], ...] = ()
+            if doc_rec and isinstance(doc_rec.metadata, dict):
+                by_page = doc_rec.metadata.get("ocr_regions_by_page")
+                if isinstance(by_page, dict):
+                    raw_regs = by_page.get(str(chunk.page_number))
+                    if isinstance(raw_regs, list):
+                        page_regions = tuple(raw_regs)
             citation = Citation(
                 doc_id=chunk.doc_id,
                 source_path=chunk.source_path,
@@ -212,6 +234,7 @@ class KnowledgeService:
                 chunk_id=chunk.chunk_id,
                 score=score,
                 excerpt=excerpt,
+                regions=page_regions,
             )
             hits.append(
                 SearchHit(

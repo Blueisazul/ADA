@@ -2,7 +2,7 @@
   "name": "ada-vscode",
   "displayName": "ADA Assistant",
   "description": "Visual Studio Code Host Adapter for ADA Autonomous Agent",
-  "version": "0.4.0",
+  "version": "0.5.0-dev",
   "publisher": "blueisazul",
   "engines": {
     "vscode": "^1.85.0"
@@ -53,6 +53,22 @@
           "type": "string",
           "default": "",
           "description": "Path to the Python executable used to launch the ADA server. If not configured, ADA searches workspace virtual environments and system PATH."
+        },
+        "ada.transportMode": {
+          "type": "string",
+          "enum": ["studio-http", "stdio-legacy"],
+          "default": "studio-http",
+          "description": "Transport mode for connecting VS Code to ADA Core (studio-http uses local HTTP/SSE API; stdio-legacy keeps backward compatibility)."
+        },
+        "ada.studioUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8765",
+          "description": "Local loopback URL of the running ADA Core Developer Studio API server."
+        },
+        "ada.studioToken": {
+          "type": "string",
+          "default": "",
+          "description": "Bearer authentication token for connecting to the local ADA Core Developer Studio API."
         }
       }
     }

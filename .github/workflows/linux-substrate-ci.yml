@@ -54,4 +54,6 @@ jobs:
                  tests/test_knowledge_core.py \
                  tests/test_analytics_engine.py \
                  tests/test_knowledge_api_and_tools.py \
-                 tests/test_knowledge_ui.py -q
+                 tests/test_knowledge_ui.py \
+                 tests/test_memory_provider_contracts.py \
+                 tests/test_mcp_tool_bridge_governance.py -q
